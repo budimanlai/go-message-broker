@@ -2,26 +2,41 @@ package redis
 
 import (
 	"context"
-	"fmt"
+	"log"
+	"time"
 
 	broker "github.com/budimanlai/go-message-broker"
 	"github.com/go-redis/redis/v8"
 )
 
+const (
+	defaultMaxRetries          = 5
+	defaultMinRetryBackoff     = 100 * time.Millisecond
+	defaultMaxRetryBackoff     = 5 * time.Second
+	defaultHealthCheckInterval = 15 * time.Second
+)
+
 type RedisAdapter struct {
-	client   *redis.Client
-	opts     *redis.Options
-	isShared bool
+	client              *redis.Client
+	opts                *redis.Options
+	isShared            bool
+	healthCheckInterval time.Duration
 }
 
 // Ensure RedisAdapter implements broker.Broker
 var _ broker.Broker = (*RedisAdapter)(nil)
 
 func NewRedisAdapter(config map[string]interface{}) (broker.Broker, error) {
+	healthCheckInterval := defaultHealthCheckInterval
+	if v, ok := config["health_check_interval"].(time.Duration); ok && v > 0 {
+		healthCheckInterval = v
+	}
+
 	if client, ok := config["redis_client"].(*redis.Client); ok {
 		return &RedisAdapter{
-			client:   client,
-			isShared: true,
+			client:              client,
+			isShared:            true,
+			healthCheckInterval: healthCheckInterval,
 		}, nil
 	}
 
@@ -29,14 +44,33 @@ func NewRedisAdapter(config map[string]interface{}) (broker.Broker, error) {
 	password, _ := config["password"].(string)
 	db, _ := config["db"].(int)
 
+	maxRetries := defaultMaxRetries
+	if v, ok := config["max_retries"].(int); ok && v >= 0 {
+		maxRetries = v
+	}
+
+	minRetryBackoff := defaultMinRetryBackoff
+	if v, ok := config["min_retry_backoff"].(time.Duration); ok && v > 0 {
+		minRetryBackoff = v
+	}
+
+	maxRetryBackoff := defaultMaxRetryBackoff
+	if v, ok := config["max_retry_backoff"].(time.Duration); ok && v > 0 {
+		maxRetryBackoff = v
+	}
+
 	opts := &redis.Options{
-		Addr:     addr,
-		Password: password,
-		DB:       db,
+		Addr:            addr,
+		Password:        password,
+		DB:              db,
+		MaxRetries:      maxRetries,
+		MinRetryBackoff: minRetryBackoff,
+		MaxRetryBackoff: maxRetryBackoff,
 	}
 
 	return &RedisAdapter{
-		opts: opts,
+		opts:                opts,
+		healthCheckInterval: healthCheckInterval,
 	}, nil
 }
 
@@ -58,30 +92,55 @@ func (r *RedisAdapter) Disconnect() error {
 	return nil
 }
 
+// Publish sends msg to topic. The underlying client is configured with
+// MaxRetries/backoff (see NewRedisAdapter), so transient connection errors
+// (e.g. a broker restart) are retried automatically before an error
+// surfaces to the caller.
 func (r *RedisAdapter) Publish(ctx context.Context, topic string, msg broker.Message) error {
 	return r.client.Publish(ctx, topic, msg.Payload).Err()
 }
 
+// Subscribe listens on topic and dispatches messages to handler.
+// go-redis's PubSub automatically reconnects and resubscribes on network
+// errors (with periodic health-check pings), so the subscription survives
+// broker restarts/connection drops without extra logic here. ctx
+// cancellation closes the subscription and stops the goroutine.
 func (r *RedisAdapter) Subscribe(ctx context.Context, topic string, handler broker.Handler) error {
 	pubsub := r.client.Subscribe(ctx, topic)
 
 	// Wait for confirmation that subscription is created
-	_, err := pubsub.Receive(ctx)
-	if err != nil {
+	if _, err := pubsub.Receive(ctx); err != nil {
+		_ = pubsub.Close()
 		return err
 	}
 
+	ch := pubsub.Channel(redis.WithChannelHealthCheckInterval(r.healthCheckInterval))
+
 	// Process messages in a background goroutine
 	go func() {
-		ch := pubsub.Channel()
-		for msg := range ch {
-			m := broker.Message{
-				Topic:   topic,
-				Payload: []byte(msg.Payload),
-				Headers: make(map[string]string),
-			}
-			if err := handler(ctx, m); err != nil {
-				fmt.Printf("Handler error: %v\n", err)
+		defer func() {
+			_ = pubsub.Close()
+		}()
+
+		for {
+			select {
+			case <-ctx.Done():
+				log.Printf("[Redis] stop subscriber: %s", topic)
+				return
+
+			case msg, ok := <-ch:
+				if !ok {
+					return
+				}
+
+				m := broker.Message{
+					Topic:   topic,
+					Payload: []byte(msg.Payload),
+					Headers: make(map[string]string),
+				}
+				if err := handler(ctx, m); err != nil {
+					log.Printf("[Redis] handler error on topic %s: %v", topic, err)
+				}
 			}
 		}
 	}()

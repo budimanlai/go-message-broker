@@ -23,6 +23,15 @@ Library ini terdiri dari dua lapisan:
 | Redis | `adapters/redis` | Redis Pub/Sub |
 | Database | `adapters/db` | Polling tabel SQL (MySQL / PostgreSQL) |
 
+### Koneksi Putus & Reconnect
+
+Adapter RabbitMQ dan Redis (mode non-shared, yaitu dibuat dari `url`/`addr`, bukan dari koneksi/client yang sudah ada) otomatis mendeteksi koneksi terputus dan mencoba tersambung kembali ke broker, baik untuk publisher maupun subscriber:
+
+- **RabbitMQ** — memantau `NotifyClose` pada koneksi AMQP. Saat putus, adapter reconnect dengan exponential backoff (default 1s–30s, dapat diatur lewat config `reconnect_min_interval` / `reconnect_max_interval`). Publish yang gagal karena koneksi putus akan menunggu reconnect lalu otomatis dicoba ulang (dibatasi oleh context/deadline pemanggil). Consumer yang terputus akan otomatis mendeklarasikan ulang queue/binding dan melanjutkan konsumsi setelah tersambung kembali.
+- **Redis** — memakai reconnect & resubscribe bawaan `go-redis` untuk Pub/Sub, ditambah `MaxRetries`/backoff (default 5x, 100ms–5s, dapat diatur lewat config `max_retries`, `min_retry_backoff`, `max_retry_backoff`) untuk command seperti `Publish`, serta health-check ping periodik pada subscription (default 15s, config `health_check_interval`).
+
+Untuk mode shared (koneksi/client dibuat dan dikelola sendiri oleh aplikasi), reconnect adalah tanggung jawab pemanggil karena adapter tidak memiliki URL/kredensial untuk redial.
+
 ## Fitur EventBus
 
 | Fitur | Keterangan |

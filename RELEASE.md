@@ -1,5 +1,18 @@
 # Release Notes
 
+## v1.3.0 — 2026-08-25
+
+### Added
+- **Auto-reconnect RabbitMQ**: koneksi non-shared kini dipantau via `NotifyClose`; saat putus, adapter reconnect otomatis dengan exponential backoff (`reconnect_min_interval` default `1s`, `reconnect_max_interval` default `30s`).
+- **Auto-reconnect Redis**: client non-shared kini dikonfigurasi dengan `MaxRetries`/backoff (`max_retries` default `5`, `min_retry_backoff` default `100ms`, `max_retry_backoff` default `5s`) sehingga command seperti `Publish` retry otomatis saat error koneksi transient. Subscription pub/sub memakai health-check ping periodik (`health_check_interval` default `15s`).
+
+### Fixed
+- **RabbitMQ publisher tidak resilient**: sebelumnya `Publish` langsung gagal permanen begitu channel/koneksi AMQP tertutup. Sekarang `Publish` menunggu reconnect (dibatasi context/deadline pemanggil) lalu otomatis retry.
+- **RabbitMQ subscriber mati saat koneksi putus**: consumer sebelumnya berhenti total tanpa upaya reconnect saat koneksi AMQP putus. Sekarang consumer otomatis redeclare queue/binding dan melanjutkan konsumsi setelah broker tersambung kembali.
+- **Redis subscriber goroutine leak**: `Subscribe` tidak menutup `PubSub` saat `ctx` dibatalkan, menyebabkan koneksi & goroutine background tidak pernah dilepas. Sekarang `ctx.Done()` menutup subscription dan menghentikan goroutine dengan bersih.
+
+---
+
 ## v1.2.0 — 2026-06-20
 
 ### Added
