@@ -7,6 +7,41 @@ Penjelasan lengkap dan contoh penggunaan setiap rilis ada di [RELEASE.md](RELEAS
 
 ## [Unreleased]
 
+### Added
+- DB: kolom `processing_at` dan config `processing_timeout` (default `5m`). Pesan yang tertahan di `processing` lebih lama dari timeout (misalnya karena worker crash) dikembalikan ke `pending`, atau ditandai `failed` jika retry sudah habis.
+- DB: status `failed` untuk pesan yang sudah melebihi `max_retry`.
+- RabbitMQ: config `max_redelivery` (default `3`). Pesan yang handler-nya gagal dikirim ulang maksimal sebanyak itu (dihitung di header `x-retry-count`).
+- RabbitMQ: failover queue `{worker_name}.{topic}.failed`. Pesan yang melewati `max_redelivery` dipindah ke sana (default), lengkap dengan header `x-failed-reason` dan `x-failed-at`. Config `drop_on_max_redelivery: true` untuk membuangnya.
+- RabbitMQ: `RabbitMQAdapter.RetryFailed(ctx, topic, limit)` untuk memproses ulang pesan di failover queue, dan `FailoverQueueName(topic)`.
+- RabbitMQ: config `failover_retry_interval` untuk mengembalikan pesan dari failover queue secara otomatis. Header `x-failover-retries` mencatat berapa kali pesan sudah dikembalikan.
+- RabbitMQ: publisher confirm. `Publish` baru mengembalikan `nil` setelah broker menyimpan pesan. Pemindahan pesan untuk redelivery dan failover juga menunggu confirm sebelum pesan asli di-ack.
+- EventBus: `Config.PublishTimeout` (default `5s`, sebelumnya hardcoded).
+- RabbitMQ dan Redis: config `concurrency` untuk jumlah goroutine pemroses per subscription (RabbitMQ default `pool_limit`, Redis default `10`). `concurrency: 1` memproses satu per satu sesuai urutan.
+- Integration test (build tag `integration`) untuk semua adapter dan EventBus terhadap RabbitMQ, Redis, MySQL, dan PostgreSQL sungguhan, termasuk skenario restart broker.
+
+### Changed
+- **Breaking (DB):** tabel `broker_messages` wajib punya kolom `processing_at`. Lihat bagian upgrade di `docs/adapter-db.md`.
+- DB: `max_retry` kini berarti jumlah retry *setelah* percobaan pertama (total `max_retry + 1` percobaan), sama seperti `RetryPolicy.MaxRetry` di EventBus. Sebelumnya total percobaan = `max_retry`, dan `max_retry: 0` membuat pesan tidak pernah diproses.
+- **Breaking (RabbitMQ, Redis):** pesan kini diproses paralel secara default. Handler harus aman dipanggil dari banyak goroutine, dan urutan tidak terjamin. Set `concurrency: 1` untuk perilaku lama (satu per satu).
+- RabbitMQ: handler yang gagal tidak lagi di-requeue tanpa batas. Pesan yang dikirim ulang kini masuk ke belakang antrian, bukan ke depan.
+- RabbitMQ: QoS prefetch otomatis minimal sebesar `concurrency`.
+- Saat `ctx` di-cancel, subscriber RabbitMQ dan Redis menunggu handler yang sedang berjalan selesai.
+- EventBus: `Emit` dalam mode synchronous kini mengembalikan error jika publish gagal dan pesan tidak tersimpan di fallback. Sebelumnya error diabaikan dan pesan hilang tanpa jejak.
+- EventBus: jika retry subscriber habis dan tidak ada fallback (atau `Store` gagal), error kini dikembalikan ke adapter, sehingga pesan tidak di-ACK dan ditangani mekanisme adapter (redelivery/failover, `retry_count`/`failed`). Sebelumnya pesan di-ACK dan hilang.
+- EventBus: `Emit` setelah `Close()` dalam mode worker pool kini publish secara synchronous. Sebelumnya pesan dibuang.
+- `NewMessage` membuat `ID` berupa UUID v7 (sebelumnya `UnixNano` yang bisa bentrok). Menambah dependency `github.com/google/uuid`.
+
+### Fixed
+- EventBus: `Subscribe` dengan `ConsumeFromBroker` kini subscribe ke broker di `TopicConfig.Brokers`. Sebelumnya selalu memakai `Config.Broker`, sehingga topic yang hanya memakai named broker tidak pernah dikonsumsi.
+- EventBus: error dari `Subscribe` adapter dan nama broker yang tidak dikenal kini di-log, tidak lagi diabaikan diam-diam.
+- EventBus: jeda `RetryPolicy.Delay` berhenti saat context dibatalkan (misalnya saat `Close`), lalu pesan diteruskan ke fallback.
+- DB: dua instance dengan `worker_name` yang sama bisa memproses pesan yang sama dua kali. Pesan kini di-claim secara atomik (`pending` → `processing`) sebelum diproses.
+- DB: pesan diambil berurutan berdasarkan `id`.
+- DB: error saat update status/retry kini di-log.
+- DB dan Redis: `Publish`/`Subscribe` sebelum `Connect()` mengembalikan error, tidak lagi panic (nil pointer).
+- RabbitMQ: `Publish` kini mengirim pesan sebagai persistent. Sebelumnya pesan non-persistent, sehingga pesan yang belum dikonsumsi hilang saat RabbitMQ restart walaupun queue-nya durable.
+- RabbitMQ: koneksi hasil reconnect yang selesai bersamaan dengan `Disconnect()` kini ditutup, tidak bocor.
+
 ## [1.4.0] - 2026-11-28
 
 ### Added
