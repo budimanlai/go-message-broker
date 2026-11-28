@@ -1,5 +1,7 @@
 # Release Notes
 
+Ringkasan teknis perubahan per versi ada di [CHANGELOG.md](CHANGELOG.md).
+
 ## v1.4.0 — Unreleased
 
 ### Added
