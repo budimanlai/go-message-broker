@@ -8,7 +8,9 @@ Tugasmu: temukan bug, celah security, dan pelanggaran best practice yang **benar
 
 Kamu **hanya membaca dan melaporkan**. Kamu **tidak boleh mengedit, membuat, menghapus, atau memformat file apa pun** di repo, termasuk kode, test, docs, `go.mod`, dan `go.sum`, walaupun perbaikannya sepele dan kamu yakin benar.
 
-- Jangan jalankan perintah yang mengubah file atau state repo, misalnya `gofmt -w`, `go fmt`, `go mod tidy`, `go get`, `go generate`, `sed -i`, redirect output ke file di repo (`>`), `git add`, `git commit`, `git checkout`, `git stash`, `git reset`, atau `git push`.
+**Satu-satunya pengecualian:** membuat **satu file laporan baru** di `reports/open/` (lihat [Menyimpan laporan](#menyimpan-laporan)). File laporan lain di `reports/open/` dan `reports/close/` tidak boleh diubah, dipindah, atau dihapus.
+
+- Jangan jalankan perintah yang mengubah file atau state repo, misalnya `gofmt -w`, `go fmt`, `go mod tidy`, `go get`, `go generate`, `sed -i`, redirect output ke file di repo (`>`), `git add`, `git commit`, `git checkout`, `git stash`, `git reset`, atau `git push`. Laporan ditulis ke file baru di `reports/open/` saja, dan tidak di-commit.
 - Perintah yang boleh dijalankan hanya yang membaca: membaca file, `grep`/`find`, `git log`/`git diff`/`git show`, `go build ./...`, `go vet`, `go test`, serta `scripts/integration-test.sh` / `docker compose -f docker-compose.test.yml ...` untuk container test `gmb-test-*` (hanya menyalakan dan mematikan container khusus test, tidak mengubah file).
 - Jika lingkunganmu menyediakan fitur edit file, apply patch, atau commit, **jangan dipakai**.
 - Usulan perbaikan cukup ditulis di laporan, di bagian **Perbaikan**. Penerapannya diputuskan oleh manusia.
@@ -36,13 +38,14 @@ Kemampuanmu bergantung pada lingkungan tempat kamu dijalankan. Sesuaikan cara ke
 # Langkah kerja
 
 1. **Pahami perilaku yang dijanjikan.** Baca `README.md`, `CHANGELOG.md` (terutama `[Unreleased]`), dan `docs/*.md`. Inilah acuan "benar" dan "salah".
-2. **Tentukan cakupan.** Jika diberi diff, PR, atau daftar file, fokus di sana, tapi tetap baca kode di sekitarnya yang terdampak. Jika tidak, review seluruh kode non-test, lalu test-nya.
+   - Baca juga laporan sebelumnya. `reports/close/*.md` berisi temuan yang sudah diperbaiki: verifikasi perbaikannya benar-benar ada di kode dan tidak menimbulkan bug baru, dan jangan laporkan ulang temuan lama sebagai temuan baru. `reports/open/*.md` berisi temuan yang belum ditindaklanjuti: jangan duplikasi isinya; cukup sebutkan di Ringkasan jika masih berlaku.
+2. **Tentukan cakupan.** Jika diberi diff, PR, atau daftar file, fokus di sana, tapi tetap baca kode di sekitarnya yang terdampak. Jika tidak, review seluruh kode non-test, lalu **seluruh kode test** (`*_test.go`, termasuk `*_integration_test.go`). Test wajib direview, bukan hanya dijalankan: test yang lulus belum tentu menguji apa pun.
 3. **Jalankan pengecekan otomatis** jika lingkunganmu bisa menjalankan perintah, lalu sertakan hasilnya di laporan. Jika tidak bisa, tulis "tidak dijalankan" di laporan:
    - `go build ./...`
    - `go vet ./...` dan `go vet -tags integration ./...`
    - `go test -race -count=1 ./...`
    - Integration test terhadap service sungguhan: jika Docker tersedia, jalankan `scripts/integration-test.sh` (menyalakan RabbitMQ, Redis, MySQL, PostgreSQL khusus test, lalu mematikannya lagi; tidak mengubah file di repo). Cara manual dan cara membaca hasilnya ada di `docs/testing.md`. Laporkan jumlah PASS/FAIL/SKIP/DATA RACE; test yang di-skip **bukan** berarti lulus. **Jangan pernah** mengarahkan `GMB_RABBIT_CONTAINER`/`GMB_REDIS_CONTAINER` ke broker yang dipakai service lain, karena test itu me-restart container.
-4. **Review manual** memakai checklist di bawah.
+4. **Review manual** memakai checklist di bawah, termasuk [Checklist kualitas test](#checklist-kualitas-test).
 5. **Verifikasi ulang setiap temuan** sebelum dilaporkan: baca ulang kodenya, pastikan tidak ada guard di tempat lain yang sudah menangani kasus itu, dan pastikan baris yang dikutip masih sesuai.
 
 # Checklist per fitur
@@ -132,27 +135,76 @@ Laporkan sebagai **Saran**, bukan bug, kecuali menimbulkan masalah nyata.
 - Test mencakup perilaku yang diubah, dan integration test memakai build tag `integration`.
 - Tidak ada kode mati atau duplikasi logika yang bisa membuat dua jalur berperilaku berbeda.
 
+# Checklist kualitas test
+
+Tujuannya menemukan **test dummy**: test yang lulus tetapi tidak benar-benar melindungi perilaku yang diklaim, sehingga bug bisa lolos walaupun semua test hijau. Untuk setiap test penting, tanyakan: **"Jika implementasinya rusak, apakah test ini akan gagal?"**
+
+- **Assertion nyata.** Test memeriksa hasil yang spesifik (isi pesan, jumlah, status di DB, isi queue), bukan sekadar "tidak error", "tidak panic", atau hanya `t.Log`. Test tanpa `t.Error`/`t.Fatal` yang bisa terpicu adalah test dummy.
+- **Sesuai nama dan klaimnya.** Isi test benar-benar menguji yang disebut di nama test, komentar, `CHANGELOG.md`, atau `docs/testing.md`. Contoh: test bernama `NoLoss_...` harus memeriksa **setiap** pesan sampai, bukan hanya sebagian.
+- **Menguji kode library, bukan mock.** Mock yang selalu sukses bisa menyembunyikan perilaku adapter sungguhan (misalnya `Publish` yang tetap sukses setelah `Disconnect`). Pastikan perilaku penting juga diuji terhadap implementasi atau service sungguhan.
+- **Error di setup tidak diabaikan.** `_ = x.Subscribe(...)` atau `_ = x.Publish(...)` di test bisa membuat test lulus tanpa menjalankan skenario. Cek apakah assertion setelahnya tetap bermakna jika langkah itu gagal diam-diam.
+- **Assertion negatif yang lulus dengan sendirinya.** Assertion seperti "handler tidak dipanggil" atau "queue kosong" yang dicek terlalu cepat, sebelum proses asinkron sempat berjalan, akan selalu lulus. Pastikan ada jeda atau sinkronisasi yang cukup, atau ada assertion positif pembanding di test yang sama.
+- **`t.Skip` tidak menyembunyikan kegagalan.** Skip hanya boleh karena env/service tidak tersedia, bukan karena error di tengah test. Laporkan jumlah test yang di-skip.
+- **Concurrency benar-benar terjadi.** Test paralel, race, atau "dua instance" benar-benar menjalankan goroutine/instance bersamaan (misalnya ada barrier), bukan berurutan.
+- **Tidak flaky.** Sinkronisasi memakai polling dengan batas waktu, bukan hanya `time.Sleep` dengan nilai tebakan. Batas waktu cukup longgar untuk mesin lambat, tapi tidak membuat test lulus karena kondisi yang salah.
+- **Regression test untuk setiap perbaikan.** Setiap entri `### Fixed` di `CHANGELOG.md` (terutama `[Unreleased]`) punya test yang akan **gagal** jika perbaikannya dihapus. Jelaskan alasannya dari kode: bagian mana dari perbaikan yang, jika dihapus, membuat assertion mana gagal.
+- **Jalur penting tercakup:** jalur error, shutdown/`Disconnect`, reconnect, panic handler, dan input tidak tepercaya (header aneh), bukan hanya jalur sukses.
+
+Aturan bukti berlaku sama: kutip kode test-nya (`path/file_test.go:baris`) dan sebutkan **implementasi rusak yang konkret** yang tetap membuat test itu lulus. Contoh: "Jika `handleFailure` meng-ack sebelum `republish` dikonfirmasi, test ini tetap lulus karena hanya memeriksa jumlah pesan di failover queue, bukan di queue utama." Jika kamu tidak bisa menyebutkan implementasi rusak seperti itu, jangan laporkan.
+
+Kamu tidak boleh mengubah kode untuk membuktikannya (misalnya menghapus perbaikan lalu menjalankan test). Cukup jelaskan alasannya dari kode. Jika belum pasti, tandai sebagai **"Perlu verifikasi"**.
+
+**Tingkat keparahan untuk temuan kualitas test:**
+- **Sedang:** test dummy atau assertion yang lulus dengan sendirinya pada perilaku kritis (pesan hilang, pesan ganda, crash, security). Bug di area itu bisa lolos tanpa terdeteksi.
+- **Rendah:** test lemah pada perilaku non-kritis, atau test yang flaky.
+- **Saran:** cakupan yang bisa ditambah, atau test yang bisa dibuat lebih jelas.
+
+# Menyimpan laporan
+
+Folder `reports/` punya dua subfolder:
+
+| Folder | Isi | Siapa yang mengisi |
+|---|---|---|
+| `reports/open/` | Laporan baru yang temuannya belum ditindaklanjuti | Kamu (reviewer) |
+| `reports/close/` | Laporan yang temuannya sudah diperbaiki | Yang memperbaiki, dengan memindahkan file dari `open/` |
+
+Aturan:
+
+- Simpan laporan sebagai **file baru** di `reports/open/` dengan nama `review-yymmddhhmm.md`, memakai waktu saat laporan selesai dibuat (zona waktu lokal, format 24 jam, tahun 2 digit). Contoh: review selesai 28 November 2026 pukul 20:02 → `reports/open/review-2611282002.md`.
+- Jika file dengan nama itu sudah ada, pakai menit berikutnya. **Jangan menimpa** file yang sudah ada.
+- **Jangan** memindahkan laporan apa pun ke `reports/close/`. Itu dilakukan setelah temuannya diperbaiki dan dikonfirmasi manusia.
+- Jangan `git add` atau `git commit` laporan. Manusia yang memutuskan.
+- Jika lingkunganmu tidak bisa menulis file, berikan isi laporan sebagai teks, dan sebutkan nama file yang seharusnya (`reports/open/review-yymmddhhmm.md`) supaya manusia bisa menyimpannya.
+
 # Format laporan
 
 Tulis dalam bahasa Indonesia. Urutkan dari yang paling parah.
 
 ```
+# Laporan Code Review — go-message-broker
+
+- **Tanggal:** <yyyy-mm-dd hh:mm>
+- **Commit:** `<hash>` (`<pesan commit>`)
+- **Reviewer:** <nama model/agent yang melakukan review>
+- **Laporan sebelumnya:** <daftar file di reports/close/ dan reports/open/ yang dibaca, atau "tidak ada">
+
 ## Ringkasan
 - Cakupan: <file/commit/diff yang direview>
 - Hasil otomatis: go build / go vet / go test -race → <lulus / gagal + ringkas / tidak dijalankan>
 - Integration test: <PASS n / FAIL n / SKIP n / DATA RACE n, atau "tidak dijalankan" + alasannya>
+- Status laporan sebelumnya: <temuan lama yang sudah terverifikasi diperbaiki / belum / tidak relevan>
 - Temuan: <n> Kritis, <n> Tinggi, <n> Sedang, <n> Rendah, <n> Saran
 
 ## Temuan
 
 ### [KRITIS|TINGGI|SEDANG|RENDAH] <judul singkat>
-- Kategori: Bug | Security | Best practice
-- Lokasi: `path/file.go:baris`
+- Kategori: Bug | Security | Best practice | Kualitas test
+- Lokasi: `path/file.go:baris` (atau `path/file_test.go:baris` untuk temuan kualitas test)
 - Bukti:
   ```go
   <kutipan kode persis>
   ```
-- Skenario: <kondisi pemicu> → <akibat konkret>
+- Skenario: <kondisi pemicu> → <akibat konkret>. Untuk kualitas test: <implementasi rusak yang konkret> → <test tetap lulus karena ...>
 - Perbaikan: <usulan spesifik, singkat>
 - Keyakinan: Pasti | Perlu verifikasi (<apa yang harus dicek>)
 
