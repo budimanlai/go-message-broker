@@ -29,6 +29,11 @@ go get github.com/go-redis/redis/v8
 | `password` | `string` | `""` | Password Redis |
 | `db` | `int` | `0` | Nomor database Redis |
 | `redis_client` | `*redis.Client` | — | Gunakan Redis client yang sudah ada (shared connection) |
+| `concurrency` | `int` | `10` | Jumlah goroutine yang memproses pesan secara paralel per subscription. `1` = diproses satu per satu sesuai urutan kedatangan |
+| `max_retries` | `int` | `5` | Retry command (misalnya `Publish`) saat error koneksi |
+| `min_retry_backoff` | `time.Duration` | `100ms` | Jeda minimal antar retry command |
+| `max_retry_backoff` | `time.Duration` | `5s` | Jeda maksimal antar retry command |
+| `health_check_interval` | `time.Duration` | `15s` | Interval ping health-check pada subscription |
 
 ## Penggunaan Dasar
 
@@ -125,8 +130,10 @@ Catatan:
 ## Perilaku Subscribe
 
 - Subscribe berjalan di goroutine terpisah.
+- Pesan diproses **paralel** oleh `concurrency` goroutine. Urutan pemrosesan tidak terjamin, dan handler harus aman dipanggil dari banyak goroutine sekaligus. Set `concurrency: 1` jika butuh urutan.
+- Saat `ctx` di-cancel, subscriber menunggu handler yang sedang berjalan selesai sebelum menutup subscription.
 - Tidak ada retry — jika handler error, pesan dilewati dan error di-log.
-- Tidak ada durability — pesan hanya diterima oleh subscriber yang sedang aktif saat pesan dikirim.
+- **Tidak ada durability.** Pesan hanya diterima oleh subscriber yang sedang aktif saat pesan dikirim. Pesan yang dikirim saat worker mati, sedang reconnect, atau sedang restart **hilang**. Handler yang gagal juga tidak dicoba ulang. Untuk data yang tidak boleh hilang (pembayaran, order), gunakan adapter RabbitMQ atau DB.
 
 ## Wire Format
 

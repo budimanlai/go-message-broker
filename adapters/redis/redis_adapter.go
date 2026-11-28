@@ -2,7 +2,9 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"log"
+	"sync"
 	"time"
 
 	broker "github.com/budimanlai/go-message-broker"
@@ -14,6 +16,7 @@ const (
 	defaultMinRetryBackoff     = 100 * time.Millisecond
 	defaultMaxRetryBackoff     = 5 * time.Second
 	defaultHealthCheckInterval = 15 * time.Second
+	defaultConcurrency         = 10
 )
 
 type RedisAdapter struct {
@@ -21,7 +24,13 @@ type RedisAdapter struct {
 	opts                *redis.Options
 	isShared            bool
 	healthCheckInterval time.Duration
+
+	// concurrency is the number of goroutines processing messages per
+	// subscription. 1 processes messages one at a time, in order.
+	concurrency int
 }
+
+var errNotConnected = errors.New("redis: adapter not connected, call Connect first")
 
 // Ensure RedisAdapter implements broker.Broker
 var _ broker.Broker = (*RedisAdapter)(nil)
@@ -32,11 +41,17 @@ func NewRedisAdapter(config map[string]interface{}) (broker.Broker, error) {
 		healthCheckInterval = v
 	}
 
+	concurrency := defaultConcurrency
+	if v, ok := config["concurrency"].(int); ok && v > 0 {
+		concurrency = v
+	}
+
 	if client, ok := config["redis_client"].(*redis.Client); ok {
 		return &RedisAdapter{
 			client:              client,
 			isShared:            true,
 			healthCheckInterval: healthCheckInterval,
+			concurrency:         concurrency,
 		}, nil
 	}
 
@@ -71,6 +86,7 @@ func NewRedisAdapter(config map[string]interface{}) (broker.Broker, error) {
 	return &RedisAdapter{
 		opts:                opts,
 		healthCheckInterval: healthCheckInterval,
+		concurrency:         concurrency,
 	}, nil
 }
 
@@ -111,6 +127,9 @@ func (r *RedisAdapter) Disconnect() error {
 // (e.g. a broker restart) are retried automatically before an error
 // surfaces to the caller.
 func (r *RedisAdapter) Publish(ctx context.Context, topic string, msg broker.Message) error {
+	if r.client == nil {
+		return errNotConnected
+	}
 	return r.client.Publish(ctx, topic, msg.Payload).Err()
 }
 
@@ -120,6 +139,9 @@ func (r *RedisAdapter) Publish(ctx context.Context, topic string, msg broker.Mes
 // broker restarts/connection drops without extra logic here. ctx
 // cancellation closes the subscription and stops the goroutine.
 func (r *RedisAdapter) Subscribe(ctx context.Context, topic string, handler broker.Handler) error {
+	if r.client == nil {
+		return errNotConnected
+	}
 	pubsub := r.client.Subscribe(ctx, topic)
 
 	// Wait for confirmation that subscription is created
@@ -130,10 +152,35 @@ func (r *RedisAdapter) Subscribe(ctx context.Context, topic string, handler brok
 
 	ch := pubsub.Channel(redis.WithChannelHealthCheckInterval(r.healthCheckInterval))
 
-	// Process messages in a background goroutine
+	// Dispatch messages to r.concurrency worker goroutines; with
+	// concurrency 1 they are handled one at a time, in arrival order.
 	go func() {
 		defer func() {
 			_ = pubsub.Close()
+		}()
+
+		jobs := make(chan *redis.Message)
+		var wg sync.WaitGroup
+		for i := 0; i < r.concurrency; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for msg := range jobs {
+					m := broker.Message{
+						Topic:   topic,
+						Payload: []byte(msg.Payload),
+						Headers: make(map[string]string),
+					}
+					if err := handler(ctx, m); err != nil {
+						log.Printf("[Redis] handler error on topic %s: %v", topic, err)
+					}
+				}
+			}()
+		}
+		// Let in-flight handlers finish before the subscription is closed.
+		defer func() {
+			close(jobs)
+			wg.Wait()
 		}()
 
 		for {
@@ -146,14 +193,11 @@ func (r *RedisAdapter) Subscribe(ctx context.Context, topic string, handler brok
 				if !ok {
 					return
 				}
-
-				m := broker.Message{
-					Topic:   topic,
-					Payload: []byte(msg.Payload),
-					Headers: make(map[string]string),
-				}
-				if err := handler(ctx, m); err != nil {
-					log.Printf("[Redis] handler error on topic %s: %v", topic, err)
+				select {
+				case jobs <- msg:
+				case <-ctx.Done():
+					log.Printf("[Redis] stop subscriber: %s", topic)
+					return
 				}
 			}
 		}
