@@ -12,6 +12,8 @@ require (
 
 require github.com/rabbitmq/amqp091-go v1.10.0
 
+require github.com/google/uuid v1.6.0
+
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/budimanlai/go-pkg v1.0.5

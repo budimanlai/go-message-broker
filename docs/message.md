@@ -18,7 +18,9 @@ type Message struct {
 msg := broker.NewMessage("order.created", []byte(`{"order_id": 123}`))
 ```
 
-`NewMessage` mengisi `ID` (dari `time.Now().UnixNano()`), `Topic`, `Payload`, dan `Timestamp` secara otomatis.
+`NewMessage` mengisi `ID`, `Topic`, `Payload`, dan `Timestamp` secara otomatis.
+
+`ID` berupa **UUID v7**, contoh `01936f8a-3c2e-7b4d-9f1a-6e2d8c4b5a10`. UUID v7 unik secara global dan menyimpan timestamp (milidetik) di 48 bit pertamanya, jadi ID bisa diurutkan berdasarkan waktu pembuatan. ID tetap unik walaupun banyak pesan dibuat bersamaan dari banyak goroutine.
 
 ## Format Payload
 
