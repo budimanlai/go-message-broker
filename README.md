@@ -86,17 +86,12 @@ go-message-broker/
 # Unit test (tidak butuh service eksternal)
 go test -race ./...
 
-# Integration test terhadap broker sungguhan. Variabel yang tidak diset akan di-skip.
-GMB_RABBIT_URL=amqp://guest:guest@localhost:5672/ \
-GMB_REDIS_ADDR=localhost:6379 \
-GMB_MYSQL_DSN='root:pass@tcp(localhost:3306)/gmb?parseTime=true' \
-GMB_PG_DSN='postgres://postgres:pass@localhost:5432/gmb?sslmode=disable' \
-go test -p 1 -race -tags integration ./...
+# Integration test terhadap RabbitMQ, Redis, MySQL, dan PostgreSQL sungguhan.
+# Service dinyalakan otomatis di Docker (port non-default) lalu dimatikan lagi.
+scripts/integration-test.sh
 ```
 
-`-p 1` membuat package dijalankan bergantian. Tanpa itu, test reconnect yang me-restart broker bisa mengganggu test package lain yang berjalan bersamaan.
-
-Set `GMB_RABBIT_CONTAINER` / `GMB_REDIS_CONTAINER` ke nama container Docker untuk ikut menjalankan test reconnect. Test ini akan me-restart container tersebut, jadi **jangan arahkan ke broker production atau broker yang dipakai service lain**.
+Panduan lengkap, termasuk cara manual, daftar env `GMB_*`, peringatan untuk test yang me-restart container, dan cara membaca hasil, ada di [docs/testing.md](docs/testing.md).
 
 ## License
 
