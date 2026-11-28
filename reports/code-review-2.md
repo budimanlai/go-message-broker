@@ -5,10 +5,11 @@
 - **Laporan sebelumnya:** `reports/code-review.md` (commit `0471b54`)
 
 ## Ringkasan
-- Cakupan: Seluruh repository setelah commit perbaikan `be8a1e3` (`Fix findings from 2026-11-28 code review audit`), mencakup 23 file yang berubah dan seluruh kode non-test/test lainnya.
-- Hasil otomatis: `go build ./...` / `go vet ./...` / `go vet -tags integration ./...` / `go test -race -count=1 ./...` → **lulus** (6 package termasuk `internal/safecall` lulus unit test dengan `-race`; integration test `-tags integration` tidak dijalankan karena env `GMB_*` tidak diset)
+- Cakupan: Seluruh repository setelah commit perbaikan `be8a1e3` (`Fix findings from 2026-11-28 code review audit`) dan `20db68b` (`Add integration test guide, compose file, and runner script`), mencakup kode utama, unit test, dan integration test terhadap service sungguhan.
+- Hasil otomatis: `go build ./...` / `go vet ./...` / `go vet -tags integration ./...` / `go test -race -count=1 ./...` → **lulus** (6 package termasuk `internal/safecall` lulus unit test dengan `-race`)
+- Integration test: **PASS 98 / FAIL 0 / SKIP 0 / DATA RACE 0** (dijalankan melalui `scripts/integration-test.sh` terhadap container Docker RabbitMQ 3, Redis 7, MySQL 8, dan PostgreSQL 16 sungguhan). Kualitas integration test valid (bukan test bohongan), namun ada 3 catatan cakupan assertion pada test yang dicantumkan di bagian Saran.
 - Status temuan sebelumnya: **10 dari 10 temuan sebelumnya (3 Kritis, 3 Tinggi, 3 Sedang, 1 Rendah) ditambah 3 saran telah diperbaiki dengan benar.**
-- Temuan tersisa / baru: 0 Kritis, 0 Tinggi, 1 Sedang, 0 Rendah, 4 Saran
+- Temuan tersisa / baru: 0 Kritis, 0 Tinggi, 1 Sedang, 0 Rendah, 7 Saran
 
 ## Temuan
 
@@ -80,6 +81,9 @@
 - `eventbus/middleware.go:32`: Pertimbangkan memanggil `safecall.Handle(ctx, handler, msg)` di dalam `applyMiddleware` supaya jika topic memakai `Middleware` tanpa `RetryPolicy` (`cfg.Retry == nil`) dan handler panic, hook `AfterHandle(ctx, msg, handlerErr)` tetap menerima error hasil recovery panic tersebut sebelum diteruskan ke adapter.
 - `eventbus/eventbus.go:201-213`, `eventbus/worker.go:39-41`: `Emit(ctx, topic, msg)` belum meneruskan `ctx` pemanggil ke `broadcast` / `publishToBroker` (untuk menghormati pembatalan/deadline `ctx` pemanggil saat antrian worker pool penuh atau saat publish synchronous).
 - `broker.go:5-10`, `factory.go:8-35`, `handler.go:5`, `queue.go:5-8`: Tambahkan komentar godoc pada tipe dan fungsi publik di root package.
+- `adapters/rabbitmq/rabbitmq_audit_integration_test.go:56-61`: Pada `TestIntegration_HandlerPanicGoesToFailover`, test langsung selesai begitu `queueLen(failover) == 1` tanpa memastikan antrian utama (`r.queueName(topic)`) sudah kosong (`queueLen == 0`). Di log eksekusi integration test terlihat `t.Cleanup` (`Disconnect()`) menutup koneksi saat `handleFailure` masih menunggu confirm dari `republish`, sehingga mencetak `move to failover queue ... failed, requeueing: Exception (504) Reason: "channel/connection is not open"` dan pesan asli tidak sempat di-Ack dari antrian utama. Tambahkan juga assertion `queueLen(t, r, r.queueName(topic)) == 0`.
+- `adapters/db/db_integration_test.go:27-52` & `adapters/db/db_audit_integration_test.go:16-35`: DDL tabel `broker` pada test masih tidak menyertakan `UNIQUE KEY idx_broker_worker_topic (worker_name, topic)` agar `TestIntegration_DuplicateRegistrationsNoDuplicateMessages` bisa menyisipkan 2 baris duplikat secara manual. Akibatnya, jalur penanganan error unique constraint di `registerWorker` (`adapters/db/db_adapter.go:288-298`) saat dua instance memanggil `Subscribe` bersamaan pada skema baru belum ikut teruji di integration test. Tambahkan satu subtest khusus yang memasang unique index tersebut lalu memanggil `Subscribe` secara paralel.
+- `eventbus/close_test.go:15-62`: Pada unit test `TestClose_EmitAfterCloseIsPublished`, mock `countingBroker.Publish` tetap mengembalikan `nil` meskipun `countingBroker.Disconnect` sudah dipanggil oleh `eb.Close()`. Pada broker sungguhan (mode non-shared), `eb.Close()` sudah memutus koneksi adapter sehingga `Emit` yang dipanggil *setelah* `eb.Close()` selesai akan gagal di `adapter.Publish` (dan masuk ke `FallbackAdapter.Store` bila dikonfigurasi, atau mengembalikan error). Sebaiknya tambahkan test dengan `FallbackAdapter` pada broker yang menolak `Publish` setelah `Disconnect()` agar sesuai perilaku adapter nyata.
 
 ## Yang sudah dicek dan aman
 - **Perbaikan Temuan Kritis #1 (`eventbus/eventbus.go:69-73, 265-313, 380-400`, `eventbus/localbus.go:57-90`):** `Close()` kini menutup `LocalBus` terlebih dahulu (sehingga pipeline local → broker tetap terkirim), melindungi `e.broadcastQueue` dengan `queueMu` + `queueClosed` (sehingga tidak ada pesan yang masuk ke channel mati saat/setelah `Close()`), idempotent dengan `closeOnce`, serta menggabungkan semua error `Disconnect()` dengan `errors.Join`. `LocalBus.Emit` setelah `Close()` mengembalikan `errLocalBusClosed`.
