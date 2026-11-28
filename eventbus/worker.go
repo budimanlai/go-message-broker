@@ -2,6 +2,7 @@ package eventbus
 
 import (
 	"context"
+	"log"
 	"time"
 
 	broker "github.com/budimanlai/go-message-broker"
@@ -23,19 +24,27 @@ func (e *eventBus) runBroadcastWorker() {
 		case <-e.ctx.Done():
 			return
 		case job := <-e.broadcastQueue:
-			e.publishSync(job)
+			if err := e.publishSync(job); err != nil {
+				// Worker pool mode cannot return errors to Emit callers.
+				log.Printf("[EventBus] %v (message lost: configure Config.Fallback to keep it)", err)
+			}
 		}
 	}
 }
 
 // publishSync executes a single publish and forwards any error to the fallback handler.
 // It is the shared execution path for both synchronous mode and worker pool mode.
-func (e *eventBus) publishSync(job broadcastJob) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// It returns an error only when the message was neither published nor stored
+// in the fallback.
+func (e *eventBus) publishSync(job broadcastJob) error {
+	ctx, cancel := context.WithTimeout(context.Background(), e.publishTimeout)
 	defer cancel()
 
 	if err := job.adapter.Publish(ctx, job.topic, job.msg); err != nil {
-		e.handlePublishError(ctx, FailedPublish{
+		// Fresh context: the publish may have failed because ctx expired.
+		fbCtx, fbCancel := context.WithTimeout(context.Background(), e.publishTimeout)
+		defer fbCancel()
+		return e.handlePublishError(fbCtx, FailedPublish{
 			Topic:   job.topic,
 			Broker:  job.name,
 			Message: job.msg,
@@ -43,4 +52,5 @@ func (e *eventBus) publishSync(job broadcastJob) {
 			Time:    time.Now(),
 		})
 	}
+	return nil
 }

@@ -135,9 +135,11 @@ func TestRetry_Exhausted_NoFallback(t *testing.T) {
 		}
 	}()
 
+	// No fallback to keep the message: the error must reach the broker
+	// adapter so it is not acked and lost.
 	err := wrapped(context.Background(), msg)
-	if err != nil {
-		t.Errorf("expected nil, got %v", err)
+	if err == nil {
+		t.Error("expected the handler error when there is no fallback")
 	}
 }
 

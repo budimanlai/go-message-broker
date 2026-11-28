@@ -96,6 +96,8 @@ eb := eventbus.NewEventBus(eventbus.Config{
 
 Jika `TopicConfig.Brokers` kosong, EventBus menggunakan `Config.Broker` (backward compatible).
 
+Aturan yang sama berlaku untuk sisi consume: topic dengan `ConsumeFromBroker: true` akan di-subscribe ke setiap broker di `TopicConfig.Brokers`, atau ke `Config.Broker` jika daftarnya kosong. Jika satu topic di-subscribe ke dua broker, handler menerima satu salinan pesan dari masing-masing broker.
+
 Nama broker yang tidak terdaftar di `Config.Brokers` menghasilkan error saat `Emit` dipanggil.
 
 ---
@@ -180,8 +182,8 @@ Topics: map[string]eventbus.TopicConfig{
 | `Delay` | Jeda antar attempt. `0` berarti retry langsung tanpa jeda |
 
 Perilaku saat semua attempt habis:
-- Jika `FallbackConfig` dikonfigurasi → pesan diteruskan ke `FallbackAdapter.Store`.
-- Broker menerima ACK — EventBus yang memiliki retry, bukan broker (tidak ada DLQ di sisi broker).
+- Jika `FallbackConfig` dikonfigurasi dan `Store` berhasil, broker menerima ACK. Tanggung jawab atas pesan berpindah ke fallback.
+- Jika tidak ada fallback, atau `Store` gagal, error dikembalikan ke adapter broker sehingga **pesan tidak di-ACK dan tidak hilang**. Adapter lalu menanganinya sesuai mekanismenya sendiri: RabbitMQ dengan redelivery lalu failover queue, DB dengan `retry_count` lalu status `failed`. Redis Pub/Sub tidak punya mekanisme ini, jadi pesannya hanya di-log.
 
 ---
 
@@ -223,7 +225,12 @@ eb := eventbus.NewEventBus(eventbus.Config{
 })
 ```
 
-Jika `Fallback` nil, kegagalan publish dan retry yang habis akan diabaikan tanpa panic.
+Jika `Fallback` nil:
+- **Publish gagal, mode synchronous:** `Emit` mengembalikan error supaya pemanggil tahu pesan belum terkirim dan bisa mencoba lagi.
+- **Publish gagal, mode worker pool:** error hanya di-log, dan **pesan hilang**, karena `Emit` sudah return lebih dulu. Pasang `Fallback` jika memakai worker pool.
+- **Retry subscriber habis:** pesan dikembalikan ke adapter broker (lihat [Retry Otomatis](#retry-otomatis)).
+
+Jika `Store` milik fallback juga gagal, `Emit` (mode synchronous) mengembalikan error yang berisi kedua penyebabnya.
 
 ---
 
@@ -244,8 +251,19 @@ eb := eventbus.NewEventBus(eventbus.Config{
 
 | Mode | `BroadcastWorkerCount` | Keterangan |
 |---|---|---|
-| Synchronous (default) | `0` | Publish berjalan di goroutine `Emit`. `Start()` opsional |
-| Worker pool | `> 0` | Publish diqueue, diproses worker. `Start()` wajib dipanggil |
+| Synchronous (default) | `0` | Publish berjalan di goroutine `Emit`. `Emit` mengembalikan error jika pesan gagal dikirim dan tidak tersimpan di fallback. `Start()` opsional |
+| Worker pool | `> 0` | Publish diqueue di memori, diproses worker. `Start()` wajib dipanggil |
+
+**Pilih mode synchronous jika pesan tidak boleh hilang.** Antrian worker pool hanya ada di memori. Pesan yang masih di antrian saat proses crash atau di-kill hilang, dan `Emit` tidak bisa melaporkan kegagalan publish.
+
+`Config.PublishTimeout` (default `5s`) membatasi lama satu publish, termasuk waktu adapter menunggu reconnect saat broker mati. Naikkan nilainya supaya `Emit` tetap berhasil melewati restart broker yang singkat:
+
+```go
+eb := eventbus.NewEventBus(eventbus.Config{
+    Broker:         rabbitAdapter,
+    PublishTimeout: 30 * time.Second,
+})
+```
 
 ---
 

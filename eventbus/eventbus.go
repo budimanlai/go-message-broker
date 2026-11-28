@@ -2,11 +2,16 @@ package eventbus
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"sync"
+	"time"
 
 	broker "github.com/budimanlai/go-message-broker"
 )
+
+const defaultPublishTimeout = 5 * time.Second
 
 type Handler = broker.Handler
 type Message = broker.Message
@@ -56,6 +61,7 @@ type eventBus struct {
 	broadcastQueue       chan broadcastJob
 	broadcastWorkerCount int
 	broadcastWg          sync.WaitGroup
+	publishTimeout       time.Duration
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -84,6 +90,10 @@ type Config struct {
 	// BroadcastQueueSize is the capacity of the broadcast job queue.
 	// Only used when BroadcastWorkerCount > 0. Defaults to 100 when unset.
 	BroadcastQueueSize int
+
+	// PublishTimeout bounds a single broker publish, including the time an
+	// adapter spends waiting for a reconnect. Defaults to 5s when unset.
+	PublishTimeout time.Duration
 
 	Topics     map[string]TopicConfig
 	Default    TopicConfig
@@ -120,9 +130,15 @@ func NewEventBus(cfg Config) EventBus {
 		defaultCfg.ConsumeFromLocal = true
 	}
 
+	publishTimeout := cfg.PublishTimeout
+	if publishTimeout <= 0 {
+		publishTimeout = defaultPublishTimeout
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 
 	return &eventBus{
+		publishTimeout:       publishTimeout,
 		local:                local,
 		broker:               cfg.Broker,
 		brokers:              cfg.Brokers,
@@ -199,10 +215,37 @@ func (e *eventBus) Subscribe(topic string, handler Handler) {
 		e.local.Subscribe(topic, wrapped)
 	}
 
-	if cfg.ConsumeFromBroker && e.broker != nil {
-		go func() {
-			_ = e.broker.Subscribe(e.ctx, topic, wrapped)
-		}()
+	if cfg.ConsumeFromBroker {
+		e.subscribeBrokers(topic, wrapped, cfg)
+	}
+}
+
+// subscribeBrokers subscribes handler on the broker(s) targeted by cfg:
+// the named brokers in cfg.Brokers when set, otherwise Config.Broker.
+// Subscribe has no error return, so failures (unknown broker name, adapter
+// Subscribe error) are logged instead of being silently dropped.
+func (e *eventBus) subscribeBrokers(topic string, handler Handler, cfg TopicConfig) {
+	var targets []resolvedBroker
+	if len(cfg.Brokers) == 0 {
+		if e.broker == nil {
+			return
+		}
+		targets = []resolvedBroker{{name: "default", adapter: e.broker}}
+	} else {
+		resolved, err := e.resolveBrokers(cfg.Brokers)
+		if err != nil {
+			log.Printf("[EventBus] subscribe topic %q: %v", topic, err)
+			return
+		}
+		targets = resolved
+	}
+
+	for _, rb := range targets {
+		go func(rb resolvedBroker) {
+			if err := rb.adapter.Subscribe(e.ctx, topic, handler); err != nil {
+				log.Printf("[EventBus] subscribe topic %q on broker %q failed: %v", topic, rb.name, err)
+			}
+		}(rb)
 	}
 }
 
@@ -215,7 +258,9 @@ func (e *eventBus) Close() error {
 	// any remaining items in the queue before disconnecting brokers.
 	e.broadcastWg.Wait()
 	for len(e.broadcastQueue) > 0 {
-		e.publishSync(<-e.broadcastQueue)
+		if err := e.publishSync(<-e.broadcastQueue); err != nil {
+			log.Printf("[EventBus] %v (message lost: configure Config.Fallback to keep it)", err)
+		}
 	}
 
 	if e.local != nil {
@@ -275,54 +320,62 @@ func (e *eventBus) broadcast(topic string, msg Message, cfg TopicConfig) error {
 		return nil
 	}
 
+	var targets []resolvedBroker
 	if len(cfg.Brokers) == 0 {
-		e.publishToDefaultBroker(topic, msg)
-		return nil
+		if e.broker == nil {
+			return nil
+		}
+		targets = []resolvedBroker{{name: "default", adapter: e.broker}}
+	} else {
+		resolved, err := e.resolveBrokers(cfg.Brokers)
+		if err != nil {
+			return err
+		}
+		targets = resolved
 	}
 
-	targets, err := e.resolveBrokers(cfg.Brokers)
-	if err != nil {
-		return err
-	}
-
+	var errs []error
 	for _, rb := range targets {
-		e.publishToBroker(rb.adapter, rb.name, topic, msg)
+		if err := e.publishToBroker(rb.adapter, rb.name, topic, msg); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return nil
-}
-
-// publishToDefaultBroker sends asynchronously via Config.Broker (backward-compat path).
-func (e *eventBus) publishToDefaultBroker(topic string, msg Message) {
-	if e.broker == nil {
-		return
-	}
-	e.publishToBroker(e.broker, "default", topic, msg)
+	return errors.Join(errs...)
 }
 
 // publishToBroker routes a single publish to the worker pool or runs it synchronously.
 // Worker pool mode: job is enqueued; a bounded set of workers performs the actual publish.
-// Synchronous mode (BroadcastWorkerCount == 0): publish runs in the caller's goroutine.
-func (e *eventBus) publishToBroker(b broker.Adapter, name string, topic string, msg Message) {
+// Synchronous mode (BroadcastWorkerCount == 0): publish runs in the caller's goroutine,
+// and an error is returned when the message could be neither published nor
+// stored in the fallback, so the caller knows it was not delivered.
+func (e *eventBus) publishToBroker(b broker.Adapter, name string, topic string, msg Message) error {
 	job := broadcastJob{adapter: b, name: name, topic: topic, msg: msg}
 
 	if e.broadcastQueue != nil {
 		select {
 		case e.broadcastQueue <- job:
+			return nil
 		case <-e.ctx.Done():
+			// Closed: the queue is no longer drained. Publish synchronously
+			// instead of dropping the message.
+			return e.publishSync(job)
 		}
-		return
 	}
 
-	e.publishSync(job)
+	return e.publishSync(job)
 }
 
-// handlePublishError forwards a failed publish to the FallbackAdapter when configured.
-// If no fallback is set, the error is silently dropped — async publish cannot surface it to the caller.
-func (e *eventBus) handlePublishError(ctx context.Context, f FailedPublish) {
+// handlePublishError forwards a failed publish to the FallbackAdapter when
+// configured. It returns an error when the message is not safely stored: no
+// fallback configured, or the fallback itself failed.
+func (e *eventBus) handlePublishError(ctx context.Context, f FailedPublish) error {
 	if e.fallback == nil || e.fallback.Adapter == nil {
-		return
+		return fmt.Errorf("eventbus: publish to broker %q failed: %w", f.Broker, f.Error)
 	}
-	_ = e.fallback.Adapter.Store(ctx, f)
+	if err := e.fallback.Adapter.Store(ctx, f); err != nil {
+		return fmt.Errorf("eventbus: publish to broker %q failed (%v) and fallback store failed: %w", f.Broker, f.Error, err)
+	}
+	return nil
 }
 
 // resolveBrokers looks up each named broker from e.brokers.

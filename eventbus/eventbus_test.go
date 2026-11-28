@@ -239,7 +239,11 @@ func TestFallback_NilFallback_NoError(t *testing.T) {
 	}()
 
 	msg := broker.NewMessage("test", []byte(`{}`))
-	eb.Emit(context.Background(), "test", msg)
+	// Synchronous mode without fallback: the caller must learn the message
+	// was not delivered.
+	if err := eb.Emit(context.Background(), "test", msg); err == nil {
+		t.Error("Emit should return an error when publish fails and no fallback is configured")
+	}
 	waitWithTimeout(&failingBroker.wg, 2*time.Second)
 }
 
