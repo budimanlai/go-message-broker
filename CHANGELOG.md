@@ -68,7 +68,7 @@ Penjelasan lengkap dan contoh penggunaan setiap rilis ada di [RELEASE.md](RELEAS
 ### Fixed
 - `worker_name` RabbitMQ tidak diterapkan ke nama queue.
 
-## [1.0.0] - 2026-05-01
+## [1.0.0] - 2026-03-24
 
 ### Added
 - Interface `Broker` (`Connect`, `Disconnect`, `Publish`, `Subscribe`).
@@ -76,7 +76,8 @@ Penjelasan lengkap dan contoh penggunaan setiap rilis ada di [RELEASE.md](RELEAS
 - Factory `broker.New` dan registry adapter.
 - Struct `Message` dan helper `broker.NewMessage`.
 
-[Unreleased]: https://github.com/budimanlai/go-message-broker/compare/v.1.2.0...HEAD
-[1.2.0]: https://github.com/budimanlai/go-message-broker/compare/v1.1.0...v.1.2.0
+[Unreleased]: https://github.com/budimanlai/go-message-broker/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/budimanlai/go-message-broker/compare/v1.2.0...v1.3.0
+[1.2.0]: https://github.com/budimanlai/go-message-broker/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/budimanlai/go-message-broker/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/budimanlai/go-message-broker/releases/tag/v1.0.0

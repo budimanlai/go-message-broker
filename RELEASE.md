@@ -69,7 +69,7 @@ Ringkasan teknis perubahan per versi ada di [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## v1.0.0 — 2026-05-01
+## v1.0.0 — 2026-03-24
 
 ### Added
 - Interface `Broker` dengan metode `Connect`, `Disconnect`, `Publish`, dan `Subscribe`.
