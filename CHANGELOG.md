@@ -7,6 +7,8 @@ Penjelasan lengkap dan contoh penggunaan setiap rilis ada di [RELEASE.md](RELEAS
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-11-28
+
 ### Added
 - `RedisAdapter.Client() *redis.Client`.
 - `DBAdapter.DB() *gorm.DB`.
@@ -76,7 +78,8 @@ Penjelasan lengkap dan contoh penggunaan setiap rilis ada di [RELEASE.md](RELEAS
 - Factory `broker.New` dan registry adapter.
 - Struct `Message` dan helper `broker.NewMessage`.
 
-[Unreleased]: https://github.com/budimanlai/go-message-broker/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/budimanlai/go-message-broker/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/budimanlai/go-message-broker/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/budimanlai/go-message-broker/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/budimanlai/go-message-broker/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/budimanlai/go-message-broker/compare/v1.0.0...v1.1.0

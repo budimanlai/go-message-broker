@@ -2,7 +2,7 @@
 
 Ringkasan teknis perubahan per versi ada di [CHANGELOG.md](CHANGELOG.md).
 
-## v1.4.0 — Unreleased
+## v1.4.0 — 2026-11-28
 
 ### Added
 - **Getter koneksi adapter**: koneksi milik adapter kini bisa dipakai ulang oleh aplikasi.
