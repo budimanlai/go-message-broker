@@ -205,7 +205,7 @@ func (e *eventBus) Emit(ctx context.Context, topic string, msg Message) error {
 		return err
 	}
 
-	if err := e.broadcast(topic, msg, cfg); err != nil {
+	if err := e.broadcast(ctx, topic, msg, cfg); err != nil {
 		return err
 	}
 
@@ -288,7 +288,7 @@ func (e *eventBus) close() error {
 	// any remaining items in the queue before disconnecting brokers.
 	e.broadcastWg.Wait()
 	for len(e.broadcastQueue) > 0 {
-		if err := e.publishSync(<-e.broadcastQueue); err != nil {
+		if err := e.publishSync(context.Background(), <-e.broadcastQueue); err != nil {
 			log.Printf("[EventBus] %v (message lost: configure Config.Fallback to keep it)", err)
 		}
 	}
@@ -344,7 +344,7 @@ func (e *eventBus) runBeforePublish(ctx context.Context, topic string, msg Messa
 
 // broadcast routes the message to the appropriate broker(s) based on TopicConfig.
 // Named brokers are resolved synchronously so routing errors surface before any goroutine is spawned.
-func (e *eventBus) broadcast(topic string, msg Message, cfg TopicConfig) error {
+func (e *eventBus) broadcast(ctx context.Context, topic string, msg Message, cfg TopicConfig) error {
 	if !cfg.EmitToBroker {
 		return nil
 	}
@@ -365,7 +365,7 @@ func (e *eventBus) broadcast(topic string, msg Message, cfg TopicConfig) error {
 
 	var errs []error
 	for _, rb := range targets {
-		if err := e.publishToBroker(rb.adapter, rb.name, topic, msg); err != nil {
+		if err := e.publishToBroker(ctx, rb.adapter, rb.name, topic, msg); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -377,7 +377,11 @@ func (e *eventBus) broadcast(topic string, msg Message, cfg TopicConfig) error {
 // Synchronous mode (BroadcastWorkerCount == 0): publish runs in the caller's goroutine,
 // and an error is returned when the message could be neither published nor
 // stored in the fallback, so the caller knows it was not delivered.
-func (e *eventBus) publishToBroker(b broker.Adapter, name string, topic string, msg Message) error {
+//
+// ctx is the Emit caller's: it bounds the wait for room in a full worker pool
+// queue and, in synchronous mode, the publish itself (together with
+// PublishTimeout). Queued jobs are published later with their own timeout.
+func (e *eventBus) publishToBroker(ctx context.Context, b broker.Adapter, name string, topic string, msg Message) error {
 	job := broadcastJob{adapter: b, name: name, topic: topic, msg: msg}
 
 	if e.broadcastQueue != nil {
@@ -389,6 +393,10 @@ func (e *eventBus) publishToBroker(b broker.Adapter, name string, topic string, 
 			case e.broadcastQueue <- job:
 				e.queueMu.RUnlock()
 				return nil
+			case <-ctx.Done():
+				// Queue full and the caller gave up: not enqueued.
+				e.queueMu.RUnlock()
+				return fmt.Errorf("eventbus: enqueue publish to broker %q: %w", name, ctx.Err())
 			case <-e.ctx.Done():
 				// Closing: fall through and publish synchronously.
 			}
@@ -396,7 +404,7 @@ func (e *eventBus) publishToBroker(b broker.Adapter, name string, topic string, 
 		e.queueMu.RUnlock()
 	}
 
-	return e.publishSync(job)
+	return e.publishSync(ctx, job)
 }
 
 // handlePublishError forwards a failed publish to the FallbackAdapter when

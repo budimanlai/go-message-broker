@@ -54,6 +54,10 @@ Penjelasan lengkap dan contoh penggunaan setiap rilis ada di [RELEASE.md](RELEAS
 - DB: error di tengah proses claim tidak lagi menelantarkan pesan yang sudah di-claim di `processing` (dan memotong jatah retry-nya). Pesan itu tetap diproses, atau dikembalikan ke `pending` tanpa menambah `retry_count` saat shutdown.
 - DB: `created_at` kini diisi dari aplikasi dalam UTC, sama seperti `processing_at`. Sebelumnya memakai `now()` database yang mengikuti time zone session.
 - EventBus: `FallbackAdapter.Store` setelah retry subscriber habis kini dibatasi `Config.PublishTimeout`, bukan selalu 5 detik.
+- RabbitMQ: `Disconnect()` tidak menghentikan consumer pada mode shared connection jika `ctx`-nya tidak di-cancel, dan pada mode biasa menutup koneksi sebelum handler yang sedang berjalan sempat ack (pesan yang sudah diproses dikirim ulang). Kini `Disconnect()` menghentikan semua consumer, menunggu handler selesai, lalu menutup koneksi. `Subscribe` setelah `Disconnect` mengembalikan error.
+- EventBus: `Emit` kini menghormati `ctx` pemanggil: membatasi publish synchronous, dan tidak lagi memblokir tanpa batas saat antrian worker pool penuh.
+- EventBus: handler yang panic di topic dengan `Middleware` tanpa `RetryPolicy` kini tetap dilaporkan ke `AfterHandle` sebagai error.
+- DB: pesan yang sudah di-claim saat `ctx` dibatalkan dikembalikan ke `pending`, tidak diproses dengan `ctx` yang sudah mati.
 
 ## [1.4.0] - 2026-11-28
 

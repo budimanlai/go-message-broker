@@ -1,6 +1,10 @@
 package eventbus
 
-import "context"
+import (
+	"context"
+
+	"github.com/budimanlai/go-message-broker/internal/safecall"
+)
 
 // Middleware wraps a handler with BeforeHandle and AfterHandle hooks.
 //
@@ -9,7 +13,8 @@ import "context"
 //	BeforeHandle → Handler → AfterHandle
 //
 // If BeforeHandle returns an error, processing stops immediately:
-// the handler and AfterHandle are not called.
+// the handler and AfterHandle are not called. A panicking handler is
+// reported to AfterHandle as an error.
 type Middleware interface {
 	BeforeHandle(ctx context.Context, msg Message) error
 	AfterHandle(ctx context.Context, msg Message, err error)
@@ -29,7 +34,8 @@ func applyMiddleware(handler Handler, middlewares []Middleware) Handler {
 			}
 		}
 
-		handlerErr := handler(ctx, msg)
+		// A panic becomes an error here so AfterHandle still sees it.
+		handlerErr := safecall.Handle(ctx, handler, msg)
 
 		for _, mw := range middlewares {
 			mw.AfterHandle(ctx, msg, handlerErr)

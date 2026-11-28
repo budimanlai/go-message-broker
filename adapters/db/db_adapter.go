@@ -376,13 +376,17 @@ func (d *DBAdapter) poll(ctx context.Context, topic string, handler broker.Handl
 	}
 	messages = claimed
 
-	if claimErr != nil && ctx.Err() != nil {
-		// Shutting down: hand the claimed rows back untouched (no retry
-		// used) instead of running handlers with a cancelled ctx.
+	if err := ctx.Err(); err != nil {
+		// Shutting down (possibly right after the last claim succeeded):
+		// hand the claimed rows back untouched (no retry used) instead of
+		// running handlers with a cancelled ctx.
 		for _, m := range messages {
 			d.releaseClaim(m.ID)
 		}
-		return claimErr
+		if claimErr != nil {
+			return claimErr
+		}
+		return err
 	}
 
 	// 3. Process messages

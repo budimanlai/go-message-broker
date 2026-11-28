@@ -84,8 +84,14 @@ type RabbitMQAdapter struct {
 	// instead of failing permanently when the broker connection drops.
 	reconnectedCh chan struct{}
 
-	stopOnce sync.Once
-	stopCh   chan struct{}
+	// stopCh is closed by Disconnect. stopMu/stopped serialize that with
+	// Subscribe registering on subWg, which tracks every subscription
+	// goroutine so Disconnect can wait for in-flight handlers (and their
+	// acks) before closing the channels and the connection.
+	stopMu  sync.Mutex
+	stopped bool
+	stopCh  chan struct{}
+	subWg   sync.WaitGroup
 }
 
 var _ broker.Broker = (*RabbitMQAdapter)(nil)
@@ -352,8 +358,18 @@ func (r *RabbitMQAdapter) Channel() (*amqp.Channel, error) {
 	return conn.Channel()
 }
 
+// Disconnect stops every subscription (also when its ctx is never
+// cancelled, and also on a shared connection), waits for in-flight handlers
+// to finish and ack, then closes the publish channel and, unless shared, the
+// connection. Subscribe after Disconnect returns an error.
 func (r *RabbitMQAdapter) Disconnect() error {
-	r.stopOnce.Do(func() { close(r.stopCh) })
+	r.stopMu.Lock()
+	if !r.stopped {
+		r.stopped = true
+		close(r.stopCh)
+	}
+	r.stopMu.Unlock()
+	r.subWg.Wait()
 
 	r.mu.RLock()
 	ch := r.pubChannel
@@ -504,12 +520,54 @@ func isRecoverable(err error) bool {
 }
 
 func (r *RabbitMQAdapter) Subscribe(ctx context.Context, topic string, handler broker.Handler) error {
-	go r.consumeLoop(ctx, topic, handler)
-	if r.failoverRetryInterval > 0 && !r.dropOnMaxRedelivery {
-		go r.autoRetryFailover(ctx, topic)
+	autoRetry := r.failoverRetryInterval > 0 && !r.dropOnMaxRedelivery
+	n := 1
+	if autoRetry {
+		n = 2
 	}
+
+	r.stopMu.Lock()
+	if r.stopped {
+		r.stopMu.Unlock()
+		return errDisconnected
+	}
+	r.subWg.Add(n)
+	r.stopMu.Unlock()
+
+	// Cancelled on Disconnect too, so the consumer stops and in-flight
+	// handlers see the cancellation.
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-r.stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	var done sync.WaitGroup
+	done.Add(n)
+	go func() {
+		defer r.subWg.Done()
+		defer done.Done()
+		r.consumeLoop(ctx, topic, handler)
+	}()
+	if autoRetry {
+		go func() {
+			defer r.subWg.Done()
+			defer done.Done()
+			r.autoRetryFailover(ctx, topic)
+		}()
+	}
+	// Release the ctx (and its watcher) once the subscription has ended.
+	go func() {
+		done.Wait()
+		cancel()
+	}()
 	return nil
 }
+
+var errDisconnected = errors.New("rabbitmq: adapter disconnected")
 
 // autoRetryFailover periodically moves messages that have been in the
 // failover queue for at least failoverRetryInterval back to the consumer

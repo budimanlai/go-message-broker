@@ -58,6 +58,9 @@ func TestIntegration_HandlerPanicGoesToFailover(t *testing.T) {
 	if c := atomic.LoadInt32(&calls); c != 2 {
 		t.Errorf("handler calls = %d, want 2 (1 + max_redelivery)", c)
 	}
+	// The original must be acked from the main queue, not just copied.
+	waitUntil(t, 10*time.Second, func() bool { return queueLen(t, r, r.queueName(topic)) == 0 },
+		"original message still in the main queue after moving it to failover")
 }
 
 // Shutdown while a handler fails: the retry copy must be published exactly
@@ -170,5 +173,79 @@ func TestIntegration_PublishWithCancelledCtxSendsNothing(t *testing.T) {
 	time.Sleep(time.Second)
 	if c := atomic.LoadInt32(&calls); c != 0 {
 		t.Fatalf("message delivered %d time(s) although Publish reported failure", c)
+	}
+}
+
+// Disconnect must stop consumers even when their ctx is never cancelled,
+// including on a shared connection (which Disconnect does not close).
+func TestIntegration_DisconnectStopsConsumerOnSharedConnection(t *testing.T) {
+	owner := newConnected(t, map[string]interface{}{"url": rabbitURL(t), "worker_name": uniq("owner")})
+	worker := uniq("w")
+	topic := uniq("it.discshared")
+	r := newConnected(t, map[string]interface{}{"amqp_connection": owner.Connection(), "worker_name": worker})
+
+	var calls int32
+	subscribeAndWait(t, context.Background(), r, topic, func(context.Context, broker.Message) error {
+		atomic.AddInt32(&calls, 1)
+		return nil
+	})
+	if err := r.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+
+	queue := worker + "." + topic
+	ch, err := owner.Channel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ch.Close()
+	q, err := ch.QueueDeclarePassive(queue, true, false, false, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.Consumers != 0 {
+		t.Fatalf("%d consumer(s) still attached after Disconnect", q.Consumers)
+	}
+	if err := owner.Publish(context.Background(), topic, broker.NewMessage(topic, []byte("x"))); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if c := atomic.LoadInt32(&calls); c != 0 {
+		t.Fatalf("handler called %d time(s) after Disconnect", c)
+	}
+	if err := r.Subscribe(context.Background(), topic, func(context.Context, broker.Message) error { return nil }); err == nil {
+		t.Fatal("Subscribe after Disconnect should fail")
+	}
+}
+
+// Disconnect waits for in-flight handlers so their ack reaches the broker;
+// otherwise a message that was fully processed is redelivered.
+func TestIntegration_DisconnectWaitsForInFlightAck(t *testing.T) {
+	worker := uniq("w")
+	topic := uniq("it.discack")
+	r := newConnected(t, map[string]interface{}{"url": rabbitURL(t), "worker_name": worker})
+
+	started := make(chan struct{}, 1)
+	subscribeAndWait(t, context.Background(), r, topic, func(context.Context, broker.Message) error {
+		started <- struct{}{}
+		time.Sleep(time.Second) // still working when Disconnect is called
+		return nil
+	})
+	if err := r.Publish(context.Background(), topic, broker.NewMessage(topic, []byte("x"))); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handler not called")
+	}
+	if err := r.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+
+	check := newConnected(t, map[string]interface{}{"url": rabbitURL(t), "worker_name": uniq("check")})
+	time.Sleep(300 * time.Millisecond)
+	if n := queueLen(t, check, worker+"."+topic); n != 0 {
+		t.Fatalf("processed message back in the queue (%d), its ack was lost", n)
 	}
 }

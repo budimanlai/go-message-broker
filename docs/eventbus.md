@@ -157,6 +157,7 @@ Beberapa aturan penting:
 - Middleware dieksekusi berurutan sesuai urutan di slice.
 - Jika `BeforeHandle` mengembalikan error, handler **tidak** dipanggil dan middleware berikutnya tidak dijalankan.
 - `AfterHandle` menerima error dari handler (nil jika sukses). `AfterHandle` **tidak** dipanggil jika `BeforeHandle` gagal.
+- Jika handler panic, panic di-recover dan `AfterHandle` menerima error `handler panic: ...`.
 
 ---
 
@@ -257,6 +258,11 @@ eb := eventbus.NewEventBus(eventbus.Config{
 | Worker pool | `> 0` | Publish diqueue di memori, diproses worker. `Start()` wajib dipanggil |
 
 **Pilih mode synchronous jika pesan tidak boleh hilang.** Antrian worker pool hanya ada di memori. Pesan yang masih di antrian saat proses crash atau di-kill hilang, dan `Emit` tidak bisa melaporkan kegagalan publish.
+
+`ctx` yang dioper ke `Emit` ikut dihormati:
+
+- **Synchronous:** publish dibatasi `ctx` pemanggil **dan** `PublishTimeout`, mana yang lebih dulu habis. Jika publish gagal karena itu, pesan tetap diteruskan ke fallback (dengan context baru).
+- **Worker pool:** jika antrian penuh, `Emit` menunggu tempat kosong paling lama sampai `ctx` pemanggil selesai, lalu mengembalikan error (pesan tidak masuk antrian). Pesan yang sudah masuk antrian dipublish worker dengan `PublishTimeout` sendiri, tidak terpengaruh `ctx` pemanggil.
 
 `Config.PublishTimeout` (default `5s`) membatasi lama satu publish, termasuk waktu adapter menunggu reconnect saat broker mati. Naikkan nilainya supaya `Emit` tetap berhasil melewati restart broker yang singkat:
 

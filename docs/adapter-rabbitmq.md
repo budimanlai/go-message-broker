@@ -155,6 +155,7 @@ Catatan lain:
 - Jika hanya **channel** yang tertutup sementara koneksi masih hidup (channel exception, queue dihapus, consumer di-cancel dari Management UI), consumer membuat ulang channel dan queue-nya sendiri dengan jeda backoff (`reconnect_min_interval` … `reconnect_max_interval`). Channel publish yang tertutup juga dibuka ulang otomatis.
 - Jika EventBus dipakai dengan `TopicConfig.Retry`, retry ditangani EventBus dan handler adapter selalu menerima `nil`, jadi `max_redelivery` tidak terpakai.
 - Saat `ctx` di-cancel, consumer berhenti mengambil pesan baru dan menunggu handler yang sedang berjalan selesai. Pesan yang sudah diambil tapi belum diproses dikembalikan ke antrian oleh broker. Handler yang gagal saat shutdown tetap dipindahkan dengan benar (redelivery/failover) tanpa menduplikasi pesan.
+- `Disconnect()` menghentikan semua consumer (walaupun `ctx`-nya tidak di-cancel, dan juga pada mode shared connection), menunggu handler yang sedang berjalan selesai dan ack-nya terkirim, baru menutup channel dan koneksi. Jadi pesan yang sudah selesai diproses tidak dikirim ulang hanya karena service dimatikan. `Subscribe` setelah `Disconnect` mengembalikan error.
 
 ## Failover Queue
 

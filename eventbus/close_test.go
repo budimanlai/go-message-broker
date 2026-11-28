@@ -190,3 +190,131 @@ func TestRetry_FallbackStoreUsesPublishTimeout(t *testing.T) {
 		t.Fatalf("Store ctx deadline in %s, want ~30s (Config.PublishTimeout)", fb.remaining)
 	}
 }
+
+// rejectingBroker behaves like a real non-shared adapter: Publish fails once
+// Disconnect has been called.
+type rejectingBroker struct {
+	closed    atomic.Bool
+	published atomic.Int64
+}
+
+func (r *rejectingBroker) Connect() error                                          { return nil }
+func (r *rejectingBroker) Disconnect() error                                       { r.closed.Store(true); return nil }
+func (r *rejectingBroker) Subscribe(context.Context, string, broker.Handler) error { return nil }
+func (r *rejectingBroker) Publish(context.Context, string, broker.Message) error {
+	if r.closed.Load() {
+		return errors.New("channel/connection is not open")
+	}
+	r.published.Add(1)
+	return nil
+}
+
+// Emit after Close on a real (disconnected) adapter must end up in the
+// fallback, or be reported to the caller when there is none.
+func TestClose_EmitAfterCloseOnDisconnectedBroker(t *testing.T) {
+	fb := &mockFallbackAdapter{}
+	b := &rejectingBroker{}
+	eb := NewEventBus(Config{
+		Broker: b, BroadcastWorkerCount: 2, Fallback: &FallbackConfig{Adapter: fb},
+		Default: TopicConfig{EmitToBroker: true},
+	})
+	_ = eb.Start(context.Background())
+	_ = eb.Close()
+	if err := eb.Emit(context.Background(), "t", broker.NewMessage("t", nil)); err != nil {
+		t.Fatalf("Emit with fallback: %v", err)
+	}
+	if fb.count() != 1 {
+		t.Fatalf("fallback stored %d, want 1", fb.count())
+	}
+
+	noFb := brokerOnlyBus(&rejectingBroker{}, 2)
+	_ = noFb.Start(context.Background())
+	_ = noFb.Close()
+	if err := noFb.Emit(context.Background(), "t", broker.NewMessage("t", nil)); err == nil {
+		t.Fatal("Emit after Close without fallback should return an error")
+	}
+}
+
+// blockingBroker blocks every Publish until release is closed.
+type blockingBroker struct {
+	countingBroker
+	release chan struct{}
+}
+
+func (b *blockingBroker) Publish(ctx context.Context, topic string, msg broker.Message) error {
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return b.countingBroker.Publish(ctx, topic, msg)
+}
+
+// A full worker pool queue must not block Emit beyond the caller's ctx.
+func TestEmit_FullQueueHonoursCallerCtx(t *testing.T) {
+	b := &blockingBroker{release: make(chan struct{})}
+	eb := NewEventBus(Config{
+		Broker: b, BroadcastWorkerCount: 1, BroadcastQueueSize: 1, PublishTimeout: time.Minute,
+		Default: TopicConfig{EmitToBroker: true},
+	})
+	_ = eb.Start(context.Background())
+	defer func() { close(b.release); _ = eb.Close() }()
+
+	// One job held by the worker, one filling the queue.
+	for i := 0; i < 2; i++ {
+		if err := eb.Emit(context.Background(), "t", broker.NewMessage("t", nil)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	startAt := time.Now()
+	err := eb.Emit(ctx, "t", broker.NewMessage("t", nil))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+	}
+	if d := time.Since(startAt); d > 2*time.Second {
+		t.Fatalf("Emit blocked %s despite caller ctx", d)
+	}
+}
+
+// In synchronous mode the caller's deadline bounds the publish too.
+func TestEmit_SyncHonoursCallerDeadline(t *testing.T) {
+	b := &blockingBroker{release: make(chan struct{})}
+	defer close(b.release)
+	fb := &mockFallbackAdapter{}
+	eb := NewEventBus(Config{
+		Broker: b, PublishTimeout: time.Minute, Fallback: &FallbackConfig{Adapter: fb},
+		Default: TopicConfig{EmitToBroker: true},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	startAt := time.Now()
+	if err := eb.Emit(ctx, "t", broker.NewMessage("t", nil)); err != nil {
+		t.Fatalf("Emit: %v (fallback should have stored it)", err)
+	}
+	if d := time.Since(startAt); d > 2*time.Second {
+		t.Fatalf("Emit took %s, want ~100ms (caller deadline)", d)
+	}
+	if fb.count() != 1 {
+		t.Fatalf("fallback stored %d, want 1", fb.count())
+	}
+}
+
+type recordingMiddleware struct{ after error }
+
+func (m *recordingMiddleware) BeforeHandle(context.Context, Message) error { return nil }
+func (m *recordingMiddleware) AfterHandle(_ context.Context, _ Message, err error) {
+	m.after = err
+}
+
+func TestMiddleware_PanicReachesAfterHandle(t *testing.T) {
+	mw := &recordingMiddleware{}
+	h := applyMiddleware(func(context.Context, Message) error { panic("boom") }, []Middleware{mw})
+	err := h(context.Background(), broker.NewMessage("t", nil))
+	if err == nil || mw.after == nil || !strings.Contains(mw.after.Error(), "handler panic") {
+		t.Fatalf("err = %v, AfterHandle got %v; want handler panic error in both", err, mw.after)
+	}
+}

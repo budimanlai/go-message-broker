@@ -116,7 +116,7 @@ Test berikut menjalankan `docker restart` atau `docker restart -t 0` (setara cra
 - **`WARNING: DATA RACE`** berarti ada data race, walaupun test-nya sendiri lulus. Ini harus dianggap temuan.
 - **Stack trace `handler panic` di log itu normal.** Beberapa test sengaja membuat handler panic untuk memastikan panic di-recover. Panic yang sudah di-recover dicatat lengkap dengan stack trace-nya. Yang menandakan masalah adalah test berstatus `FAIL` atau proses test berhenti dengan `panic:` di level paling atas.
 - Log seperti `connection lost`, `reconnect attempt failed`, atau `moved to failover queue` juga normal: itu output dari skenario gagal yang memang sedang diuji.
-- Hasil acuan saat dokumen ini ditulis: **98 PASS, 0 FAIL, 0 SKIP, 0 DATA RACE**. Durasi sekitar 1–2 menit, sebagian besar untuk test restart RabbitMQ.
+- Hasil acuan saat dokumen ini ditulis: **105 PASS, 0 FAIL, 0 SKIP, 0 DATA RACE**. Durasi sekitar 1–2 menit, sebagian besar untuk test restart RabbitMQ.
 
 ## Apa Saja yang Diuji
 
@@ -130,6 +130,7 @@ Integration test ada di file `*_integration_test.go` (build tag `integration`).
 | Retry dan failover | `HandlerErrorRequeues`, `MaxRedeliveryMovesToFailover` (termasuk `RetryFailed`), `DropOnMaxRedelivery`, `AutoRetryFailover` |
 | Paralel vs berurutan | `ParallelProcessing`, `SequentialProcessingKeepsOrder` |
 | Shared connection dan getter | `SharedConnectionAndGetters` |
+| `Disconnect` | `DisconnectStopsConsumerOnSharedConnection`, `DisconnectWaitsForInFlightAck` |
 | Pesan tidak hilang | `MessagesSurviveBrokerRestart`, `NoLoss_BrokerKilled`, `NoLoss_PublishDuringBrokerCrash`, `NoLoss_WorkerCrash`, `ReconnectAfterBrokerRestart` |
 | Panic dan shutdown | `HandlerPanicGoesToFailover`, `FailureDuringShutdownNoDuplicate` |
 | Channel tertutup (koneksi masih hidup) | `ConsumerResumesAfterChannelLevelClose`, `PublishReopensClosedChannel` |
@@ -153,6 +154,7 @@ Integration test ada di file `*_integration_test.go` (build tag `integration`).
 | Pesan tertahan (`processing_timeout`) | `RecoverStaleProcessing` |
 | Banyak instance, `worker_name` sama | `SameWorkerNoDuplicateProcessing` |
 | Shared instance dan lifecycle | `SharedInstance`, `DisconnectStopsPolling` |
+| Skema yang disarankan (unique index), banyak instance `Subscribe` bersamaan | `ConcurrentSubscribeWithUniqueIndex` (memakai database terpisah `gmb_unique` yang dibuat otomatis) |
 
 ### EventBus (`eventbus`)
 

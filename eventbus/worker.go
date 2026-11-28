@@ -24,7 +24,7 @@ func (e *eventBus) runBroadcastWorker() {
 		case <-e.ctx.Done():
 			return
 		case job := <-e.broadcastQueue:
-			if err := e.publishSync(job); err != nil {
+			if err := e.publishSync(context.Background(), job); err != nil {
 				// Worker pool mode cannot return errors to Emit callers.
 				log.Printf("[EventBus] %v (message lost: configure Config.Fallback to keep it)", err)
 			}
@@ -35,9 +35,10 @@ func (e *eventBus) runBroadcastWorker() {
 // publishSync executes a single publish and forwards any error to the fallback handler.
 // It is the shared execution path for both synchronous mode and worker pool mode.
 // It returns an error only when the message was neither published nor stored
-// in the fallback.
-func (e *eventBus) publishSync(job broadcastJob) error {
-	ctx, cancel := context.WithTimeout(context.Background(), e.publishTimeout)
+// in the fallback. The publish is bounded by parent and PublishTimeout,
+// whichever ends first; the fallback always gets a fresh context.
+func (e *eventBus) publishSync(parent context.Context, job broadcastJob) error {
+	ctx, cancel := context.WithTimeout(parent, e.publishTimeout)
 	defer cancel()
 
 	if err := job.adapter.Publish(ctx, job.topic, job.msg); err != nil {
