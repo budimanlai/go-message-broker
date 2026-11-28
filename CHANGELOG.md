@@ -7,6 +7,10 @@ Penjelasan lengkap dan contoh penggunaan setiap rilis ada di [RELEASE.md](RELEAS
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-11-28
+
+Rilis ini memuat breaking change (ditandai **Breaking**) walaupun nomor versinya minor, supaya module path tetap `github.com/budimanlai/go-message-broker` tanpa `/v2`. Baca langkah upgrade di [RELEASE.md](RELEASE.md#v150--2026-11-28) sebelum memperbarui.
+
 ### Added
 - DB: kolom `processing_at` dan config `processing_timeout` (default `5m`). Pesan yang tertahan di `processing` lebih lama dari timeout (misalnya karena worker crash) dikembalikan ke `pending`, atau ditandai `failed` jika retry sudah habis.
 - DB: status `failed` untuk pesan yang sudah melebihi `max_retry`.
@@ -18,6 +22,8 @@ Penjelasan lengkap dan contoh penggunaan setiap rilis ada di [RELEASE.md](RELEAS
 - EventBus: `Config.PublishTimeout` (default `5s`, sebelumnya hardcoded).
 - RabbitMQ dan Redis: config `concurrency` untuk jumlah goroutine pemroses per subscription (RabbitMQ default `pool_limit`, Redis default `10`). `concurrency: 1` memproses satu per satu sesuai urutan.
 - Integration test (build tag `integration`) untuk semua adapter dan EventBus terhadap RabbitMQ, Redis, MySQL, dan PostgreSQL sungguhan, termasuk skenario restart broker.
+- `docker-compose.test.yml`, `scripts/integration-test.sh`, dan panduan `docs/testing.md` untuk menjalankan integration test dengan satu perintah.
+- Godoc untuk tipe dan fungsi publik di root package.
 
 ### Changed
 - **Breaking (DB):** tabel `broker_messages` wajib punya kolom `processing_at`. Lihat bagian upgrade di `docs/adapter-db.md`.
@@ -26,7 +32,7 @@ Penjelasan lengkap dan contoh penggunaan setiap rilis ada di [RELEASE.md](RELEAS
 - RabbitMQ: handler yang gagal tidak lagi di-requeue tanpa batas. Pesan yang dikirim ulang kini masuk ke belakang antrian, bukan ke depan.
 - RabbitMQ: QoS prefetch otomatis minimal sebesar `concurrency`.
 - Saat `ctx` di-cancel, subscriber RabbitMQ dan Redis menunggu handler yang sedang berjalan selesai.
-- EventBus: `Emit` dalam mode synchronous kini mengembalikan error jika publish gagal dan pesan tidak tersimpan di fallback. Sebelumnya error diabaikan dan pesan hilang tanpa jejak.
+- **Breaking (EventBus):** `Emit` dalam mode synchronous kini mengembalikan error jika publish gagal dan pesan tidak tersimpan di fallback. Sebelumnya error diabaikan dan pesan hilang tanpa jejak.
 - EventBus: jika retry subscriber habis dan tidak ada fallback (atau `Store` gagal), error kini dikembalikan ke adapter, sehingga pesan tidak di-ACK dan ditangani mekanisme adapter (redelivery/failover, `retry_count`/`failed`). Sebelumnya pesan di-ACK dan hilang.
 - EventBus: `Emit` ke broker yang dipanggil bersamaan dengan atau setelah `Close()` dalam mode worker pool kini publish secara synchronous. Sebelumnya pesan bisa masuk ke antrian yang sudah tidak diproses dan hilang tanpa error.
 - EventBus: `Close()` kini menutup LocalBus lebih dulu (supaya pipeline local → broker tetap terkirim), aman dipanggil berulang kali, dan menggabungkan error `Disconnect` dari semua broker. Sebelumnya error named broker diabaikan.
@@ -130,7 +136,8 @@ Penjelasan lengkap dan contoh penggunaan setiap rilis ada di [RELEASE.md](RELEAS
 - Factory `broker.New` dan registry adapter.
 - Struct `Message` dan helper `broker.NewMessage`.
 
-[Unreleased]: https://github.com/budimanlai/go-message-broker/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/budimanlai/go-message-broker/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/budimanlai/go-message-broker/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/budimanlai/go-message-broker/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/budimanlai/go-message-broker/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/budimanlai/go-message-broker/compare/v1.1.0...v1.2.0

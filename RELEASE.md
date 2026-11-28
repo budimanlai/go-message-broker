@@ -2,6 +2,52 @@
 
 Ringkasan teknis perubahan per versi ada di [CHANGELOG.md](CHANGELOG.md).
 
+## v1.5.0 — 2026-11-28
+
+Fokus rilis ini: **pesan tidak hilang dan tidak diproses ganda tanpa disadari**, baik saat broker restart atau mati, saat worker crash, maupun saat service dimatikan. Seluruh perubahan sudah melewati dua putaran code review independen dan diuji dengan integration test terhadap RabbitMQ, Redis, MySQL, dan PostgreSQL sungguhan.
+
+> ⚠️ **Rilis ini memuat breaking change** walaupun nomor versinya minor. Baca [Langkah upgrade](#langkah-upgrade-dari-v140) sebelum memperbarui.
+
+### Langkah upgrade dari v1.4.0
+
+1. **DB adapter: tambahkan kolom `processing_at`** sebelum deploy, lalu deploy ke semua instance sekaligus:
+   ```sql
+   -- MySQL
+   ALTER TABLE broker_messages ADD COLUMN processing_at DATETIME NULL;
+   -- PostgreSQL
+   ALTER TABLE broker_messages ADD COLUMN processing_at TIMESTAMP NULL;
+   ```
+   Disarankan juga (opsional) memperlebar `broker.worker_name` ke `VARCHAR(255)` dan menambah unique index `(worker_name, topic)`. SQL lengkapnya ada di [docs/adapter-db.md](docs/adapter-db.md#upgrade-dari-versi--v140).
+2. **RabbitMQ & Redis: handler kini dipanggil paralel.** Pastikan handler aman dipanggil dari banyak goroutine. Jika butuh urutan atau perilaku lama, set `"concurrency": 1`.
+3. **EventBus: tangani error dari `Emit`.** Di mode synchronous, `Emit` kini mengembalikan error jika pesan gagal dikirim dan tidak tersimpan di fallback (sebelumnya hilang diam-diam). `Emit` juga kini menghormati deadline `ctx` yang dioper.
+4. **DB: arti `max_retry` berubah** menjadi jumlah retry setelah percobaan pertama (total `max_retry + 1`), sama seperti `RetryPolicy.MaxRetry`.
+5. **`Disconnect()` kini menunggu handler yang sedang berjalan selesai** di semua adapter. Pastikan handler menghormati `ctx` supaya shutdown tidak tertahan.
+
+### Added
+- **RabbitMQ — batas redelivery dan failover queue.** Handler yang gagal dikirim ulang maksimal `max_redelivery` kali (default `3`), lalu dipindah ke `{worker_name}.{topic}.failed`, tidak dibuang. Kembalikan dengan `RetryFailed(ctx, topic, limit)` atau otomatis lewat `failover_retry_interval`. Set `drop_on_max_redelivery: true` jika memang ingin dibuang.
+- **RabbitMQ — publisher confirm dan pesan persistent.** `Publish` baru sukses setelah broker menyimpan pesan, jadi pesan tidak hilang walaupun RabbitMQ di-restart atau crash.
+- **RabbitMQ & Redis — pemrosesan paralel** dengan config `concurrency` (RabbitMQ default `pool_limit`, Redis default `10`).
+- **DB — pemulihan pesan tertahan.** Pesan yang tertahan di `processing` lebih lama dari `processing_timeout` (default `5m`, misalnya karena worker crash) dicoba lagi, atau ditandai `failed` jika retry habis.
+- **EventBus — `Config.PublishTimeout`** (default `5s`).
+- **Integration test dengan satu perintah:** `scripts/integration-test.sh`. Panduan lengkap di [docs/testing.md](docs/testing.md).
+
+### Changed
+- `NewMessage` membuat ID berupa **UUID v7** (urut berdasarkan waktu, tidak bisa bentrok).
+- `Disconnect()` di semua adapter menghentikan subscription walaupun `ctx`-nya tidak di-cancel, dan menunggu handler yang sedang berjalan. `Subscribe` setelah `Disconnect` mengembalikan error.
+- `EventBus.Close()` menutup LocalBus lebih dulu, aman dipanggil berulang, dan melaporkan error dari semua broker.
+
+### Fixed
+- **Pesan hilang:** pesan RabbitMQ non-persistent hilang saat restart; `Emit` worker pool saat/setelah `Close()` bisa hilang; retry EventBus yang habis tanpa fallback membuat pesan di-ACK dan hilang.
+- **Pesan diproses ganda:** dua instance DB dengan `worker_name` sama memproses pesan yang sama; registrasi worker ganda di tabel `broker`; duplikasi pesan RabbitMQ saat shutdown; ack yang hilang karena koneksi ditutup sebelum handler selesai.
+- **Security:** panic di handler tidak lagi mematikan proses (sebelumnya bisa menjadi crash-loop tanpa batas di RabbitMQ), dan header `x-retry-count` dari publisher eksternal dibatasi.
+- **Ketahanan koneksi:** consumer RabbitMQ pulih sendiri saat hanya channel-nya yang tertutup; channel publish dibuka ulang otomatis.
+- **EventBus:** `Subscribe` kini menghormati named broker di `TopicConfig.Brokers`.
+- **Lainnya:** `Publish`/`Subscribe` sebelum `Connect()` tidak lagi panic; goroutine tidak bocor setelah `Disconnect()`; timestamp DB konsisten dalam UTC.
+
+Daftar lengkap ada di [CHANGELOG.md](CHANGELOG.md#150---2026-11-28).
+
+---
+
 ## v1.4.0 — 2026-11-28
 
 ### Added
