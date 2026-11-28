@@ -17,6 +17,27 @@ const defaultExchange = "eventbus"
 const (
 	defaultReconnectMinInterval = 1 * time.Second
 	defaultReconnectMaxInterval = 30 * time.Second
+
+	// defaultMaxRedelivery is how many times a message whose handler fails is
+	// redelivered before it is moved to the failover queue (or dropped when
+	// drop_on_max_redelivery is set).
+	defaultMaxRedelivery = 3
+
+	// retryCountHeader carries how many times a message has been redelivered
+	// after a handler failure.
+	retryCountHeader = "x-retry-count"
+
+	// Headers added to messages moved to the failover queue.
+	failedReasonHeader = "x-failed-reason"
+	failedAtHeader     = "x-failed-at"
+
+	// failoverRetriesHeader counts how many times a message was moved back
+	// from the failover queue (manually or automatically).
+	failoverRetriesHeader = "x-failover-retries"
+
+	// failoverSuffix is appended to the consumer queue name to form the
+	// failover queue: {worker_name}.{topic}.failed
+	failoverSuffix = ".failed"
 )
 
 type RabbitMQAdapter struct {
@@ -24,6 +45,23 @@ type RabbitMQAdapter struct {
 	isShared   bool
 	poolLimit  int
 	workerName string
+
+	// maxRedelivery is the number of redeliveries after the first failed
+	// attempt; a message is handled at most maxRedelivery+1 times.
+	maxRedelivery int
+
+	// dropOnMaxRedelivery discards messages that exhausted maxRedelivery
+	// instead of moving them to the failover queue (the default).
+	dropOnMaxRedelivery bool
+
+	// concurrency is the number of goroutines processing deliveries per
+	// subscription. 1 processes messages one at a time, in order.
+	concurrency int
+
+	// failoverRetryInterval, when > 0, makes each subscription move messages
+	// that have been in its failover queue for at least this long back to the
+	// consumer queue automatically. 0 = only via RetryFailed.
+	failoverRetryInterval time.Duration
 
 	reconnectMinInterval time.Duration
 	reconnectMaxInterval time.Duration
@@ -67,33 +105,60 @@ func NewRabbitMQAdapter(config map[string]interface{}) (broker.Broker, error) {
 		maxInterval = minInterval
 	}
 
+	maxRedelivery := defaultMaxRedelivery
+	if v, ok := config["max_redelivery"].(int); ok && v >= 0 {
+		maxRedelivery = v
+	}
+
+	dropOnMaxRedelivery, _ := config["drop_on_max_redelivery"].(bool)
+
+	// Default: process up to pool_limit messages in parallel.
+	concurrency := poolLimit
+	if v, ok := config["concurrency"].(int); ok && v > 0 {
+		concurrency = v
+	}
+
+	failoverRetryInterval, _ := config["failover_retry_interval"].(time.Duration)
+	if failoverRetryInterval < 0 {
+		failoverRetryInterval = 0
+	}
+
+	adapter := &RabbitMQAdapter{
+		failoverRetryInterval: failoverRetryInterval,
+		poolLimit:             poolLimit,
+		workerName:            workerName,
+		maxRedelivery:         maxRedelivery,
+		dropOnMaxRedelivery:   dropOnMaxRedelivery,
+		concurrency:           concurrency,
+		reconnectMinInterval:  minInterval,
+		reconnectMaxInterval:  maxInterval,
+		stopCh:                make(chan struct{}),
+		reconnectedCh:         make(chan struct{}),
+	}
+
 	if conn, ok := config["amqp_connection"].(*amqp.Connection); ok {
-		return &RabbitMQAdapter{
-			conn:                 conn,
-			isShared:             true,
-			poolLimit:            poolLimit,
-			workerName:           workerName,
-			reconnectMinInterval: minInterval,
-			reconnectMaxInterval: maxInterval,
-			stopCh:               make(chan struct{}),
-			reconnectedCh:        make(chan struct{}),
-		}, nil
+		adapter.conn = conn
+		adapter.isShared = true
+		return adapter, nil
 	}
 
 	url, ok := config["url"].(string)
 	if !ok {
 		return nil, fmt.Errorf("rabbitmq url required")
 	}
+	adapter.url = url
+	return adapter, nil
+}
 
-	return &RabbitMQAdapter{
-		url:                  url,
-		poolLimit:            poolLimit,
-		workerName:           workerName,
-		reconnectMinInterval: minInterval,
-		reconnectMaxInterval: maxInterval,
-		stopCh:               make(chan struct{}),
-		reconnectedCh:        make(chan struct{}),
-	}, nil
+// queueName returns the consumer queue for topic: {worker_name}.{topic}
+func (r *RabbitMQAdapter) queueName(topic string) string {
+	return fmt.Sprintf("%s.%s", r.workerName, topic)
+}
+
+// FailoverQueueName returns the queue that holds messages for topic which
+// exhausted max_redelivery: {worker_name}.{topic}.failed
+func (r *RabbitMQAdapter) FailoverQueueName(topic string) string {
+	return r.queueName(topic) + failoverSuffix
 }
 
 func (r *RabbitMQAdapter) Connect() error {
@@ -106,7 +171,12 @@ func (r *RabbitMQAdapter) Connect() error {
 		if err != nil {
 			return err
 		}
+		if err := ch.Confirm(false); err != nil {
+			_ = ch.Close()
+			return err
+		}
 		if err := ch.ExchangeDeclare(defaultExchange, "topic", true, false, false, false, nil); err != nil {
+			_ = ch.Close()
 			return err
 		}
 
@@ -142,6 +212,15 @@ func (r *RabbitMQAdapter) dialAndSetup() error {
 		return err
 	}
 
+	// Publisher confirms: Publish only reports success once the broker has
+	// taken responsibility for the message (persisted it to disk for
+	// persistent messages on durable queues).
+	if err := ch.Confirm(false); err != nil {
+		_ = ch.Close()
+		_ = conn.Close()
+		return err
+	}
+
 	if err := ch.ExchangeDeclare(defaultExchange, "topic", true, false, false, false, nil); err != nil {
 		_ = ch.Close()
 		_ = conn.Close()
@@ -149,6 +228,16 @@ func (r *RabbitMQAdapter) dialAndSetup() error {
 	}
 
 	r.mu.Lock()
+	select {
+	case <-r.stopCh:
+		// Disconnect ran while we were dialing: drop the new connection
+		// instead of leaking it.
+		r.mu.Unlock()
+		_ = ch.Close()
+		_ = conn.Close()
+		return fmt.Errorf("rabbitmq: adapter disconnected")
+	default:
+	}
 	old := r.conn
 	r.conn = conn
 	r.pubChannel = ch
@@ -282,7 +371,7 @@ func (r *RabbitMQAdapter) Publish(ctx context.Context, topic string, msg broker.
 			return fmt.Errorf("channel not initialized")
 		}
 
-		err := ch.PublishWithContext(
+		conf, err := ch.PublishWithDeferredConfirmWithContext(
 			ctx,
 			defaultExchange,
 			topic,
@@ -290,13 +379,18 @@ func (r *RabbitMQAdapter) Publish(ctx context.Context, topic string, msg broker.
 			false,
 			amqp.Publishing{
 				ContentType: "application/json",
-				MessageId:   msg.ID,
-				Timestamp:   msg.Timestamp,
-				Body:        msg.Payload,
+				// Persistent so messages in durable queues survive a broker restart.
+				DeliveryMode: amqp.Persistent,
+				MessageId:    msg.ID,
+				Timestamp:    msg.Timestamp,
+				Body:         msg.Payload,
 			},
 		)
 		if err == nil {
-			return nil
+			err = waitConfirm(ctx, ch, conf)
+			if err == nil {
+				return nil
+			}
 		}
 
 		// Shared connections aren't auto-reconnected by this adapter, and
@@ -316,6 +410,27 @@ func (r *RabbitMQAdapter) Publish(ctx context.Context, topic string, msg broker.
 	}
 }
 
+// waitConfirm waits for the broker's publisher confirm. A confirm that never
+// arrives because the channel closed (connection lost) is reported as
+// amqp.ErrClosed so callers treat it as recoverable and publish again after
+// reconnecting. The message may then be delivered twice (at-least-once).
+func waitConfirm(ctx context.Context, ch *amqp.Channel, conf *amqp.DeferredConfirmation) error {
+	if conf == nil { // channel not in confirm mode
+		return nil
+	}
+	acked, err := conf.WaitContext(ctx)
+	if err != nil {
+		return err
+	}
+	if acked {
+		return nil
+	}
+	if ch.IsClosed() {
+		return amqp.ErrClosed
+	}
+	return errors.New("rabbitmq: broker rejected the message (nack)")
+}
+
 // isRecoverable reports whether err indicates a closed AMQP channel/connection,
 // which a reconnect can resolve.
 func isRecoverable(err error) bool {
@@ -331,7 +446,39 @@ func isRecoverable(err error) bool {
 
 func (r *RabbitMQAdapter) Subscribe(ctx context.Context, topic string, handler broker.Handler) error {
 	go r.consumeLoop(ctx, topic, handler)
+	if r.failoverRetryInterval > 0 && !r.dropOnMaxRedelivery {
+		go r.autoRetryFailover(ctx, topic)
+	}
 	return nil
+}
+
+// autoRetryFailover periodically moves messages that have been in the
+// failover queue for at least failoverRetryInterval back to the consumer
+// queue, until ctx is cancelled or the adapter is disconnected.
+func (r *RabbitMQAdapter) autoRetryFailover(ctx context.Context, topic string) {
+	ticker := time.NewTicker(r.failoverRetryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.stopCh:
+			return
+		case <-ticker.C:
+			moved, err := r.retryFailed(ctx, topic, 0, r.failoverRetryInterval)
+			if err != nil {
+				// Not connected yet / reconnecting, or the consumer has not
+				// declared the failover queue yet: try again next tick.
+				if ctx.Err() == nil {
+					log.Printf("[RabbitMQ] auto retry of failover queue for %q skipped: %v", topic, err)
+				}
+				continue
+			}
+			if moved > 0 {
+				log.Printf("[RabbitMQ] auto retry: moved %d message(s) from %s back to %s", moved, r.FailoverQueueName(topic), r.queueName(topic))
+			}
+		}
+	}
 }
 
 // consumeLoop keeps a consumer running for topic, transparently
@@ -397,12 +544,24 @@ func (r *RabbitMQAdapter) setupConsumer(conn *amqp.Connection, topic string) (ch
 		return nil, nil, "", "", err
 	}
 
-	if err = ch.Qos(r.poolLimit, 0, false); err != nil {
+	// Prefetch at least as many messages as there are workers, otherwise
+	// some workers would sit idle.
+	prefetch := r.poolLimit
+	if r.concurrency > prefetch {
+		prefetch = r.concurrency
+	}
+	// Confirm mode so redelivery/failover republishes are only acked once
+	// the broker has the copy (see republish).
+	if err = ch.Confirm(false); err != nil {
+		_ = ch.Close()
+		return nil, nil, "", "", err
+	}
+	if err = ch.Qos(prefetch, 0, false); err != nil {
 		_ = ch.Close()
 		return nil, nil, "", "", err
 	}
 
-	queueName = fmt.Sprintf("%s.%s", r.workerName, topic)
+	queueName = r.queueName(topic)
 
 	q, err := ch.QueueDeclare(
 		queueName,
@@ -420,6 +579,15 @@ func (r *RabbitMQAdapter) setupConsumer(conn *amqp.Connection, topic string) (ch
 	if err = ch.QueueBind(q.Name, topic, defaultExchange, false, nil); err != nil {
 		_ = ch.Close()
 		return nil, nil, "", "", err
+	}
+
+	if !r.dropOnMaxRedelivery {
+		// Durable failover queue (not bound to the exchange: only this
+		// adapter writes to it, through the default exchange).
+		if _, err = ch.QueueDeclare(r.FailoverQueueName(topic), true, false, false, false, nil); err != nil {
+			_ = ch.Close()
+			return nil, nil, "", "", err
+		}
 	}
 
 	consumerTag = fmt.Sprintf("%s-%d", queueName, time.Now().UnixNano())
@@ -442,11 +610,31 @@ func (r *RabbitMQAdapter) setupConsumer(conn *amqp.Connection, topic string) (ch
 }
 
 // runConsumer processes deliveries until ctx is cancelled or the channel
-// closes (e.g. because the connection was lost).
+// closes (e.g. because the connection was lost). Deliveries are handed to
+// r.concurrency worker goroutines; with concurrency 1 they are processed one
+// at a time, in queue order.
 func (r *RabbitMQAdapter) runConsumer(ctx context.Context, ch *amqp.Channel, msgs <-chan amqp.Delivery, consumerTag, queueName, topic string, handler broker.Handler) {
 	defer func() {
 		_ = ch.Cancel(consumerTag, false)
 		_ = ch.Close()
+	}()
+
+	jobs := make(chan amqp.Delivery)
+	var wg sync.WaitGroup
+	for i := 0; i < r.concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for d := range jobs {
+				r.handleDelivery(ctx, ch, d, queueName, topic, handler)
+			}
+		}()
+	}
+	// Runs before the channel is closed (defers are LIFO), so in-flight
+	// handlers can still ack their messages.
+	defer func() {
+		close(jobs)
+		wg.Wait()
 	}()
 
 	for {
@@ -459,25 +647,224 @@ func (r *RabbitMQAdapter) runConsumer(ctx context.Context, ch *amqp.Channel, msg
 			if !ok {
 				return
 			}
-
-			m := broker.Message{
-				ID:        d.MessageId,
-				Topic:     topic,
-				Payload:   d.Body,
-				Headers:   make(map[string]string),
-				Timestamp: d.Timestamp,
-			}
-
-			if err := handler(ctx, m); err != nil {
-				log.Printf("handler error: %v", err)
-
-				// retry simple (requeue)
-				_ = d.Nack(false, true)
-			} else {
-				_ = d.Ack(false)
+			select {
+			case jobs <- d:
+			case <-ctx.Done():
+				// Not acked: the broker requeues it when the channel closes.
+				log.Printf("[RabbitMQ] stop consumer: %s", queueName)
+				return
 			}
 		}
 	}
+}
+
+func (r *RabbitMQAdapter) handleDelivery(ctx context.Context, ch *amqp.Channel, d amqp.Delivery, queueName, topic string, handler broker.Handler) {
+	m := broker.Message{
+		ID:        d.MessageId,
+		Topic:     topic,
+		Payload:   d.Body,
+		Headers:   make(map[string]string),
+		Timestamp: d.Timestamp,
+	}
+
+	if err := handler(ctx, m); err != nil {
+		r.handleFailure(ctx, ch, d, queueName, err)
+		return
+	}
+	_ = d.Ack(false)
+}
+
+// handleFailure redelivers a message whose handler failed, up to
+// maxRedelivery times. After that the message is moved to the failover
+// queue (default), where it is kept until RetryFailed moves it back, or
+// dropped when drop_on_max_redelivery is set. Either way a message that
+// always fails cannot loop forever.
+//
+// Classic queues do not count redeliveries, so the count is kept in the
+// x-retry-count header: the message is republished with the incremented
+// count straight to this consumer's own queue (default exchange, routing key
+// = queue name, so other services' queues do not get a copy) and the original
+// delivery is acked. The retried message goes to the back of the queue.
+func (r *RabbitMQAdapter) handleFailure(ctx context.Context, ch *amqp.Channel, d amqp.Delivery, queueName string, handlerErr error) {
+	retries := retryCount(d.Headers)
+	if retries >= r.maxRedelivery {
+		if r.dropOnMaxRedelivery {
+			log.Printf("[RabbitMQ] dropping message %q from %s after %d redeliveries: %v", d.MessageId, queueName, retries, handlerErr)
+			// requeue=false: dead-lettered if the queue has a DLX, otherwise discarded.
+			_ = d.Nack(false, false)
+			return
+		}
+
+		failover := queueName + failoverSuffix
+		headers := copyHeaders(d.Headers)
+		headers[failedReasonHeader] = handlerErr.Error()
+		headers[failedAtHeader] = time.Now().UTC().Format(time.RFC3339)
+		if err := republish(ctx, ch, failover, d, headers); err != nil {
+			log.Printf("[RabbitMQ] move to failover queue %s failed, requeueing: %v", failover, err)
+			_ = d.Nack(false, true)
+			return
+		}
+		log.Printf("[RabbitMQ] message %q moved to failover queue %s after %d redeliveries: %v", d.MessageId, failover, retries, handlerErr)
+		_ = d.Ack(false)
+		return
+	}
+
+	log.Printf("[RabbitMQ] handler error on %s (redelivery %d/%d): %v", queueName, retries+1, r.maxRedelivery, handlerErr)
+
+	headers := copyHeaders(d.Headers)
+	headers[retryCountHeader] = int32(retries + 1)
+	if err := republish(ctx, ch, queueName, d, headers); err != nil {
+		// Could not republish: fall back to a plain requeue so the message
+		// is not lost (it keeps its current retry count).
+		log.Printf("[RabbitMQ] republish for retry failed, requeueing: %v", err)
+		_ = d.Nack(false, true)
+		return
+	}
+	_ = d.Ack(false)
+}
+
+// republish publishes a copy of d (same body, ID, timestamp) with headers
+// straight to queue through the default exchange, and waits for the broker
+// to confirm it. Persistent so it survives a broker restart. Callers ack the
+// original delivery only after this returns nil, so the message always exists
+// in at least one queue.
+func republish(ctx context.Context, ch *amqp.Channel, queue string, d amqp.Delivery, headers amqp.Table) error {
+	conf, err := ch.PublishWithDeferredConfirmWithContext(ctx, "", queue, false, false, amqp.Publishing{
+		Headers:      headers,
+		ContentType:  d.ContentType,
+		DeliveryMode: amqp.Persistent,
+		MessageId:    d.MessageId,
+		Timestamp:    d.Timestamp,
+		Body:         d.Body,
+	})
+	if err != nil {
+		return err
+	}
+	return waitConfirm(ctx, ch, conf)
+}
+
+func copyHeaders(h amqp.Table) amqp.Table {
+	out := amqp.Table{}
+	for k, v := range h {
+		out[k] = v
+	}
+	return out
+}
+
+// RetryFailed moves up to limit messages from topic's failover queue back to
+// its consumer queue, so they are processed again with a fresh redelivery
+// budget. Use it once the cause of the failures is fixed (e.g. a downstream
+// payment service is back up). limit <= 0 moves every message that is in the
+// failover queue when the call starts. It returns how many were moved.
+//
+// Messages that fail again simply end up back in the failover queue. The
+// adapter must be connected.
+func (r *RabbitMQAdapter) RetryFailed(ctx context.Context, topic string, limit int) (int, error) {
+	return r.retryFailed(ctx, topic, limit, 0)
+}
+
+// retryFailed implements RetryFailed. Messages that have been in the failover
+// queue for less than minAge are left there; since the queue is FIFO, moving
+// stops at the first such message.
+func (r *RabbitMQAdapter) retryFailed(ctx context.Context, topic string, limit int, minAge time.Duration) (int, error) {
+	ch, err := r.Channel()
+	if err != nil {
+		return 0, err
+	}
+	defer ch.Close()
+
+	if err := ch.Confirm(false); err != nil {
+		return 0, err
+	}
+
+	failover := r.FailoverQueueName(topic)
+	q, err := ch.QueueDeclarePassive(failover, true, false, false, false, nil)
+	if err != nil {
+		return 0, fmt.Errorf("rabbitmq: failover queue %s: %w", failover, err)
+	}
+	// Bound the loop by the count at start so messages that fail again and
+	// return to the failover queue during the call are not picked up twice.
+	toMove := q.Messages
+	if limit > 0 && limit < toMove {
+		toMove = limit
+	}
+
+	target := r.queueName(topic)
+	moved := 0
+	for moved < toMove {
+		if err := ctx.Err(); err != nil {
+			return moved, err
+		}
+		d, ok, err := ch.Get(failover, false)
+		if err != nil {
+			return moved, err
+		}
+		if !ok {
+			break // queue drained
+		}
+
+		if minAge > 0 {
+			if at, ok := failedAt(d.Headers); ok && time.Since(at) < minAge {
+				_ = d.Nack(false, true) // too recent: leave it (back at the head)
+				break
+			}
+		}
+
+		headers := copyHeaders(d.Headers)
+		delete(headers, retryCountHeader)
+		delete(headers, failedReasonHeader)
+		delete(headers, failedAtHeader)
+		headers[failoverRetriesHeader] = int32(intHeader(d.Headers, failoverRetriesHeader) + 1)
+
+		if err := republish(ctx, ch, target, d, headers); err != nil {
+			_ = d.Nack(false, true) // keep it in the failover queue
+			return moved, err
+		}
+		// Only remove from the failover queue once the broker confirmed the
+		// copy, so a message is never lost in between.
+		if err := d.Ack(false); err != nil {
+			return moved, err
+		}
+		moved++
+	}
+	return moved, nil
+}
+
+// failedAt parses the x-failed-at header.
+func failedAt(h amqp.Table) (time.Time, bool) {
+	s, ok := h[failedAtHeader].(string)
+	if !ok {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	return t, err == nil
+}
+
+// retryCount reads the x-retry-count header.
+func retryCount(h amqp.Table) int { return intHeader(h, retryCountHeader) }
+
+// intHeader reads an integer header, accepting any integer type a publisher
+// (or another AMQP client) might have used. Missing or non-integer: 0.
+func intHeader(h amqp.Table, key string) int {
+	switch v := h[key].(type) {
+	case int:
+		return v
+	case int8:
+		return int(v)
+	case int16:
+		return int(v)
+	case int32:
+		return int(v)
+	case int64:
+		return int(v)
+	case uint8:
+		return int(v)
+	case uint16:
+		return int(v)
+	case uint32:
+		return int(v)
+	}
+	return 0
 }
 
 func init() {
