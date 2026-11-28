@@ -1,0 +1,66 @@
+# Service untuk integration test (lihat docs/testing.md).
+#
+# Port sengaja dibuat berbeda dari port default supaya tidak bentrok dengan
+# RabbitMQ/Redis/MySQL/PostgreSQL lain yang mungkin sudah berjalan di mesin
+# yang sama. Semua container diberi prefix gmb-test- dan HANYA untuk test:
+# test reconnect akan me-restart dan mematikan paksa container ini.
+#
+#   docker compose -f docker-compose.test.yml up -d --wait
+#   docker compose -f docker-compose.test.yml down -v
+
+name: gmb-test
+
+services:
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: gmb-test-rabbit
+    # Hostname tetap: RabbitMQ menyimpan data per nama node, jadi pesan
+    # persistent hanya bertahan saat restart jika hostname tidak berubah.
+    hostname: gmb-test-rabbit
+    ports:
+      - "25672:5672"   # AMQP
+      - "35672:15672"  # Management UI (guest/guest)
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 3s
+      timeout: 10s
+      retries: 40
+
+  redis:
+    image: redis:7
+    container_name: gmb-test-redis
+    ports:
+      - "26379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  mysql:
+    image: mysql:8
+    container_name: gmb-test-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: pass
+      MYSQL_DATABASE: gmb
+    ports:
+      - "23306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-ppass", "--silent"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+  postgres:
+    image: postgres:16
+    container_name: gmb-test-pg
+    environment:
+      POSTGRES_PASSWORD: pass
+      POSTGRES_DB: gmb
+    ports:
+      - "25432:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "gmb"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
