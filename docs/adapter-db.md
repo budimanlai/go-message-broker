@@ -133,6 +133,34 @@ b, err := broker.New("db", map[string]interface{}{
 })
 ```
 
+## Mengambil Koneksi dari Adapter
+
+Jika adapter membuat koneksinya sendiri (dari `driver` + `dsn`), Anda bisa mengambil `*gorm.DB`-nya untuk query aplikasi, tanpa membuka connection pool kedua:
+
+```go
+import dbadapter "github.com/budimanlai/go-message-broker/adapters/db"
+
+b, _ := broker.New("db", map[string]interface{}{
+    "driver":      "mysql",
+    "dsn":         "user:pass@tcp(localhost:3306)/app?parseTime=true",
+    "worker_name": "invoice-service",
+})
+if err := b.Connect(); err != nil {
+    log.Fatal(err)
+}
+defer b.Disconnect()
+
+if da, ok := b.(*dbadapter.DBAdapter); ok {
+    db := da.DB() // *gorm.DB
+    db.Where("status = ?", "unpaid").Find(&invoices)
+}
+```
+
+Catatan:
+- `DB()` mengembalikan `nil` jika dipanggil **sebelum** `Connect()` (mode non-shared). Pada mode shared, yang dikembalikan adalah instance yang Anda oper lewat `db_instance`.
+- Jangan tutup koneksinya sendiri. Gunakan `b.Disconnect()`.
+- `*gorm.DB` aman dipakai dari banyak goroutine dan boleh disimpan.
+
 ## Alur Status Pesan
 
 ```

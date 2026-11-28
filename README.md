@@ -32,6 +32,19 @@ Adapter RabbitMQ dan Redis (mode non-shared, yaitu dibuat dari `url`/`addr`, buk
 
 Untuk mode shared (koneksi/client dibuat dan dikelola sendiri oleh aplikasi), reconnect adalah tanggung jawab pemanggil karena adapter tidak memiliki URL/kredensial untuk redial.
 
+### Memakai Ulang Koneksi
+
+Koneksi bisa dibagi ke dua arah:
+
+- **Aplikasi → adapter**: oper koneksi yang sudah ada lewat config (`amqp_connection`, `redis_client`, `db_instance`).
+- **Adapter → aplikasi**: ambil koneksi milik adapter lewat getter: `RabbitMQAdapter.Connection()` / `Channel()`, `RedisAdapter.Client()`, `DBAdapter.DB()`. Dari EventBus, adapter bisa diambil kembali dengan `Broker()` dan `GetBroker(name)`.
+
+```go
+if ra, ok := b.(*redisadapter.RedisAdapter); ok {
+    ra.Client().Set(ctx, "key", "value", 0)
+}
+```
+
 ## Fitur EventBus
 
 | Fitur | Keterangan |

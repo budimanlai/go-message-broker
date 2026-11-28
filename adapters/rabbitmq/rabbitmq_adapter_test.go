@@ -28,3 +28,28 @@ func TestIsRecoverable(t *testing.T) {
 		})
 	}
 }
+
+func TestConnection_NonSharedBeforeConnectIsNil(t *testing.T) {
+	b, err := NewRabbitMQAdapter(map[string]interface{}{"url": "amqp://localhost"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := b.(*RabbitMQAdapter)
+	if r.Connection() != nil {
+		t.Error("Connection() before Connect should be nil")
+	}
+	if _, err := r.Channel(); err == nil {
+		t.Error("Channel() before Connect should return an error")
+	}
+}
+
+func TestConnection_SharedReturnsSameConnection(t *testing.T) {
+	conn := &amqp.Connection{}
+	b, err := NewRabbitMQAdapter(map[string]interface{}{"amqp_connection": conn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := b.(*RabbitMQAdapter).Connection(); got != conn {
+		t.Errorf("Connection() = %p, want shared %p", got, conn)
+	}
+}

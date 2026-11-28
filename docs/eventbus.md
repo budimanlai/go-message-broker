@@ -100,6 +100,29 @@ Nama broker yang tidak terdaftar di `Config.Brokers` menghasilkan error saat `Em
 
 ---
 
+## Mengambil Broker dari EventBus
+
+Adapter yang sudah dioper ke EventBus bisa diambil kembali, misalnya supaya koneksinya dipakai ulang di bagian lain aplikasi:
+
+| Method | Return | Keterangan |
+|---|---|---|
+| `Broker()` | `broker.Broker` | Broker default dari `Config.Broker` (`nil` jika tidak diset) |
+| `GetBroker(name)` | `(broker.Adapter, bool)` | Adapter bernama dari `Config.Brokers`; `false` jika nama tidak ada |
+
+```go
+import redisadapter "github.com/budimanlai/go-message-broker/adapters/redis"
+
+if b, ok := eb.GetBroker("redis"); ok {
+    if ra, ok := b.(*redisadapter.RedisAdapter); ok {
+        ra.Client().Set(ctx, "key", "value", 0)
+    }
+}
+```
+
+Untuk mengambil koneksi mentah (`*redis.Client`, `*gorm.DB`, `*amqp.Connection`), lakukan type assertion ke tipe adapter lalu panggil getter-nya. Lihat dokumentasi masing-masing adapter: [Redis](./adapter-redis.md#mengambil-client-dari-adapter), [Database](./adapter-db.md#mengambil-koneksi-dari-adapter), [RabbitMQ](./adapter-rabbitmq.md#mengambil-koneksi-dari-adapter).
+
+---
+
 ## Middleware
 
 Middleware dieksekusi untuk setiap pesan yang diterima handler subscriber. Urutan eksekusi:

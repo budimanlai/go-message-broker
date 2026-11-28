@@ -316,3 +316,41 @@ func TestWorkerPool_ProcessesJobs(t *testing.T) {
 		t.Errorf("Publish count: got %d, want 1", mock.count())
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Broker getters
+// ---------------------------------------------------------------------------
+
+func TestEventBus_BrokerGetters(t *testing.T) {
+	def := &mockBroker{}
+	rabbit := &mockBroker{}
+	redis := &mockBroker{}
+
+	eb := NewEventBus(Config{
+		Broker:  def,
+		Brokers: map[string]broker.Adapter{"rabbit": rabbit, "redis": redis},
+	})
+
+	if got := eb.Broker(); got != def {
+		t.Errorf("Broker() = %v, want default broker", got)
+	}
+	if got, ok := eb.GetBroker("rabbit"); !ok || got != rabbit {
+		t.Errorf("GetBroker(rabbit) = %v, %v", got, ok)
+	}
+	if got, ok := eb.GetBroker("redis"); !ok || got != redis {
+		t.Errorf("GetBroker(redis) = %v, %v", got, ok)
+	}
+	if got, ok := eb.GetBroker("missing"); ok || got != nil {
+		t.Errorf("GetBroker(missing) = %v, %v; want nil, false", got, ok)
+	}
+}
+
+func TestEventBus_BrokerGetters_Unset(t *testing.T) {
+	eb := NewEventBus(Config{})
+	if eb.Broker() != nil {
+		t.Error("Broker() should be nil when Config.Broker is unset")
+	}
+	if _, ok := eb.GetBroker("any"); ok {
+		t.Error("GetBroker should report false when Config.Brokers is unset")
+	}
+}

@@ -223,6 +223,37 @@ func (r *RabbitMQAdapter) reconnectLoop() {
 	}
 }
 
+// Connection returns the adapter's current *amqp.Connection so the application
+// can open its own channels on it (conn.Channel()) instead of dialing a second
+// connection.
+//
+// For a non-shared adapter the connection is dialed in Connect, so Connection
+// returns nil before Connect has been called. For a shared adapter it returns
+// the connection passed via the "amqp_connection" config key.
+//
+// IMPORTANT: a non-shared adapter replaces its connection with a new one every
+// time it auto-reconnects, so a previously returned connection may already be
+// closed. Call Connection again whenever you need a channel rather than
+// caching the result, and check IsClosed() if in doubt. Do not Close the
+// returned connection; use Disconnect instead.
+func (r *RabbitMQAdapter) Connection() *amqp.Connection {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.conn
+}
+
+// Channel opens a new AMQP channel on the adapter's current connection.
+// It is a convenience wrapper around Connection().Channel() that returns an
+// error instead of panicking when the adapter is not connected. The caller
+// owns the returned channel and must Close it when done.
+func (r *RabbitMQAdapter) Channel() (*amqp.Channel, error) {
+	conn := r.Connection()
+	if conn == nil || conn.IsClosed() {
+		return nil, fmt.Errorf("rabbitmq: not connected")
+	}
+	return conn.Channel()
+}
+
 func (r *RabbitMQAdapter) Disconnect() error {
 	r.stopOnce.Do(func() { close(r.stopCh) })
 

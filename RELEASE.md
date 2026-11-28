@@ -1,5 +1,20 @@
 # Release Notes
 
+## v1.4.0 — Unreleased
+
+### Added
+- **Getter koneksi adapter**: koneksi milik adapter kini bisa dipakai ulang oleh aplikasi.
+  - `RedisAdapter.Client() *redis.Client`
+  - `DBAdapter.DB() *gorm.DB`
+  - `RabbitMQAdapter.Connection() *amqp.Connection` dan `RabbitMQAdapter.Channel() (*amqp.Channel, error)`. Koneksi RabbitMQ diganti setiap auto-reconnect, jadi panggil ulang getter-nya, jangan simpan hasilnya.
+  - Semua getter mengembalikan `nil` sebelum `Connect()` pada mode non-shared.
+- **Getter broker di EventBus**: `EventBus.Broker()` mengembalikan `Config.Broker`, dan `EventBus.GetBroker(name)` mengembalikan adapter bernama dari `Config.Brokers`.
+
+### Changed
+- Interface `EventBus` mendapat dua method baru (`Broker`, `GetBroker`). Kode yang hanya *memakai* EventBus tidak terpengaruh. Hanya implementasi custom/mock dari interface `EventBus` di luar library yang perlu menambahkan kedua method ini.
+
+---
+
 ## v1.3.0 — 2026-08-25
 
 ### Added

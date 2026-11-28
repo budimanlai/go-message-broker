@@ -106,6 +106,19 @@ func (d *DBAdapter) Connect() error {
 	return nil
 }
 
+// DB returns the underlying *gorm.DB so the application can reuse the same
+// database connection pool for its own queries.
+//
+// For a non-shared adapter the connection is opened in Connect, so DB returns
+// nil before Connect has been called. For a shared adapter it returns the
+// instance passed via the "db_instance" config key.
+//
+// The connection is owned by the adapter (unless shared): do not close it;
+// use Disconnect instead. *gorm.DB is safe for concurrent use and can be kept.
+func (d *DBAdapter) DB() *gorm.DB {
+	return d.db
+}
+
 func (d *DBAdapter) Disconnect() error {
 	if d.isShared {
 		return nil

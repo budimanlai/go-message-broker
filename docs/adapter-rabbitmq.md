@@ -96,6 +96,47 @@ b, err := broker.New("rabbitmq", map[string]interface{}{
 
 Saat menggunakan shared connection, pemanggilan `b.Disconnect()` tidak akan menutup koneksi AMQP — tanggung jawab penutupan ada di kode yang membuat koneksi.
 
+## Mengambil Koneksi dari Adapter
+
+Jika adapter membuat koneksinya sendiri (dari `url`), Anda bisa memakai koneksi AMQP yang sama untuk kebutuhan lain di aplikasi (misalnya declare queue khusus atau publish ke exchange lain) tanpa dial koneksi kedua.
+
+| Method | Return | Keterangan |
+|---|---|---|
+| `Connection()` | `*amqp.Connection` | Koneksi aktif saat ini (`nil` sebelum `Connect()`) |
+| `Channel()` | `(*amqp.Channel, error)` | Membuka channel baru di koneksi aktif; error jika belum/tidak terhubung |
+
+```go
+import rabbitadapter "github.com/budimanlai/go-message-broker/adapters/rabbitmq"
+
+b, _ := broker.New("rabbitmq", map[string]interface{}{
+    "url":         "amqp://user:password@localhost:5672/",
+    "worker_name": "order-service",
+})
+if err := b.Connect(); err != nil {
+    log.Fatal(err)
+}
+defer b.Disconnect()
+
+ra, ok := b.(*rabbitadapter.RabbitMQAdapter)
+if !ok {
+    log.Fatal("bukan RabbitMQ adapter")
+}
+
+ch, err := ra.Channel() // channel milik Anda, wajib di-Close
+if err != nil {
+    log.Fatal(err)
+}
+defer ch.Close()
+
+_, err = ch.QueueDeclare("report.jobs", true, false, false, false, nil)
+```
+
+**Penting — jangan simpan `*amqp.Connection` terlalu lama.** Pada mode non-shared, adapter mengganti koneksinya dengan objek baru setiap kali auto-reconnect. Koneksi yang pernah Anda ambil bisa saja sudah tertutup. Panggil `Connection()` / `Channel()` lagi setiap kali butuh channel baru, dan buka ulang channel Anda bila channel lama tertutup (pantau dengan `ch.NotifyClose`).
+
+Catatan lain:
+- Jangan panggil `Close()` pada koneksi hasil `Connection()`. Gunakan `b.Disconnect()`.
+- Channel AMQP tidak aman dipakai bersamaan dari banyak goroutine. Buka satu channel per goroutine atau per kebutuhan.
+
 ## Perilaku Subscribe
 
 - Queue bersifat **durable** — pesan tidak hilang saat RabbitMQ restart.

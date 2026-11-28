@@ -36,6 +36,13 @@ type EventBus interface {
 	Emit(ctx context.Context, topic string, msg Message) error
 	Subscribe(topic string, handler Handler)
 	Close() error
+
+	// Broker returns the default broker set via Config.Broker (nil if unset).
+	Broker() broker.Broker
+
+	// GetBroker returns the named adapter registered in Config.Brokers.
+	// The second return value is false if no adapter has that name.
+	GetBroker(name string) (broker.Adapter, bool)
 }
 
 type eventBus struct {
@@ -229,6 +236,17 @@ func (e *eventBus) Close() error {
 		return e.broker.Disconnect()
 	}
 	return nil
+}
+
+// Broker returns the default broker set via Config.Broker.
+func (e *eventBus) Broker() broker.Broker {
+	return e.broker
+}
+
+// GetBroker returns the named adapter registered in Config.Brokers.
+func (e *eventBus) GetBroker(name string) (broker.Adapter, bool) {
+	b, ok := e.brokers[name]
+	return b, ok
 }
 
 // getTopicConfig returns the per-topic config, falling back to the default.

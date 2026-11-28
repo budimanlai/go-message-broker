@@ -82,6 +82,20 @@ func (r *RedisAdapter) Connect() error {
 	return r.client.Ping(context.Background()).Err()
 }
 
+// Client returns the underlying *redis.Client so the application can reuse
+// the same connection pool for its own Redis commands (GET/SET, etc.).
+//
+// For a non-shared adapter the client is created in Connect, so Client
+// returns nil before Connect has been called. For a shared adapter it returns
+// the client passed via the "redis_client" config key.
+//
+// The client is owned by the adapter (unless shared): do not call Close on it;
+// use Disconnect instead. *redis.Client manages its own pool and reconnects
+// transparently, so the returned value is safe to keep and use concurrently.
+func (r *RedisAdapter) Client() *redis.Client {
+	return r.client
+}
+
 func (r *RedisAdapter) Disconnect() error {
 	if r.isShared {
 		return nil

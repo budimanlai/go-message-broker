@@ -93,6 +93,35 @@ b, err := broker.New("redis", map[string]interface{}{
 
 Saat menggunakan shared client, pemanggilan `b.Disconnect()` tidak akan menutup koneksi Redis.
 
+## Mengambil Client dari Adapter
+
+Kebalikan dari shared client: jika adapter membuat koneksinya sendiri (dari `addr`), Anda bisa mengambil `*redis.Client`-nya untuk dipakai ulang di aplikasi (misalnya untuk cache `GET`/`SET`), tanpa membuat connection pool kedua.
+
+`broker.New` mengembalikan interface `broker.Broker`, jadi lakukan type assertion ke `*redis.RedisAdapter` terlebih dahulu:
+
+```go
+import (
+    broker "github.com/budimanlai/go-message-broker"
+    redisadapter "github.com/budimanlai/go-message-broker/adapters/redis"
+)
+
+b, _ := broker.New("redis", map[string]interface{}{"addr": "localhost:6379"})
+if err := b.Connect(); err != nil {
+    log.Fatal(err)
+}
+defer b.Disconnect()
+
+if ra, ok := b.(*redisadapter.RedisAdapter); ok {
+    client := ra.Client() // *redis.Client
+    client.Set(ctx, "last_order", "123", 0)
+}
+```
+
+Catatan:
+- `Client()` mengembalikan `nil` jika dipanggil **sebelum** `Connect()` (mode non-shared). Pada mode shared, yang dikembalikan adalah client yang Anda oper lewat `redis_client`.
+- Jangan panggil `client.Close()`. Gunakan `b.Disconnect()` supaya penutupan tetap dikelola adapter.
+- `*redis.Client` mengelola pool dan reconnect sendiri, jadi aman disimpan dan dipakai dari banyak goroutine.
+
 ## Perilaku Subscribe
 
 - Subscribe berjalan di goroutine terpisah.
