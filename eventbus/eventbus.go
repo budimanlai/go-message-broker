@@ -63,6 +63,15 @@ type eventBus struct {
 	broadcastWg          sync.WaitGroup
 	publishTimeout       time.Duration
 
+	// queueMu/queueClosed make enqueueing and Close mutually exclusive: once
+	// Close has set queueClosed nothing is put on broadcastQueue any more,
+	// and anything enqueued before that is drained by Close.
+	queueMu     sync.RWMutex
+	queueClosed bool
+
+	closeOnce sync.Once
+	closeErr  error
+
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -208,7 +217,7 @@ func (e *eventBus) Subscribe(topic string, handler Handler) {
 
 	// applyRetry wraps only the handler; applyMiddleware wraps the retry loop.
 	// Order: BeforeHandle → [retry(handler)] → AfterHandle
-	withRetry := applyRetry(handler, cfg.Retry, e.fallback, topic)
+	withRetry := applyRetry(handler, cfg.Retry, e.fallback, topic, e.publishTimeout)
 	wrapped := applyMiddleware(withRetry, cfg.Middleware)
 
 	if cfg.ConsumeFromLocal && e.local != nil {
@@ -249,10 +258,31 @@ func (e *eventBus) subscribeBrokers(topic string, handler Handler, cfg TopicConf
 	}
 }
 
+// Close stops the bus: local handlers are drained first (they may still Emit
+// to brokers), then queued broker publishes are flushed, then every broker is
+// disconnected. It is safe to call more than once; later calls return the
+// first call's result.
 func (e *eventBus) Close() error {
+	e.closeOnce.Do(func() { e.closeErr = e.close() })
+	return e.closeErr
+}
+
+func (e *eventBus) close() error {
+	// Local first: its handlers commonly forward to brokers (pipelines), and
+	// those publishes must still go through below.
+	if e.local != nil {
+		e.local.Close()
+	}
+
 	if e.cancel != nil {
 		e.cancel()
 	}
+
+	// From here on publishToBroker publishes synchronously. Taking the write
+	// lock waits for any enqueue in progress, so the drain below sees it.
+	e.queueMu.Lock()
+	e.queueClosed = true
+	e.queueMu.Unlock()
 
 	// Wait for broadcast workers to finish their current job, then drain
 	// any remaining items in the queue before disconnecting brokers.
@@ -263,24 +293,23 @@ func (e *eventBus) Close() error {
 		}
 	}
 
-	if e.local != nil {
-		e.local.Close()
-	}
-
+	var errs []error
 	disconnected := map[broker.Adapter]bool{}
-
-	for _, b := range e.brokers {
+	for name, b := range e.brokers {
 		if disconnected[b] {
 			continue
 		}
-		_ = b.Disconnect()
+		if err := b.Disconnect(); err != nil {
+			errs = append(errs, fmt.Errorf("eventbus: disconnect broker %q: %w", name, err))
+		}
 		disconnected[b] = true
 	}
-
 	if e.broker != nil && !disconnected[e.broker] {
-		return e.broker.Disconnect()
+		if err := e.broker.Disconnect(); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // Broker returns the default broker set via Config.Broker.
@@ -352,14 +381,19 @@ func (e *eventBus) publishToBroker(b broker.Adapter, name string, topic string, 
 	job := broadcastJob{adapter: b, name: name, topic: topic, msg: msg}
 
 	if e.broadcastQueue != nil {
-		select {
-		case e.broadcastQueue <- job:
-			return nil
-		case <-e.ctx.Done():
-			// Closed: the queue is no longer drained. Publish synchronously
-			// instead of dropping the message.
-			return e.publishSync(job)
+		// Held while enqueueing so Close cannot finish draining the queue
+		// in between (a job put on the queue after the drain would be lost).
+		e.queueMu.RLock()
+		if !e.queueClosed {
+			select {
+			case e.broadcastQueue <- job:
+				e.queueMu.RUnlock()
+				return nil
+			case <-e.ctx.Done():
+				// Closing: fall through and publish synchronously.
+			}
 		}
+		e.queueMu.RUnlock()
 	}
 
 	return e.publishSync(job)

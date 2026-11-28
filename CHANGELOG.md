@@ -28,7 +28,11 @@ Penjelasan lengkap dan contoh penggunaan setiap rilis ada di [RELEASE.md](RELEAS
 - Saat `ctx` di-cancel, subscriber RabbitMQ dan Redis menunggu handler yang sedang berjalan selesai.
 - EventBus: `Emit` dalam mode synchronous kini mengembalikan error jika publish gagal dan pesan tidak tersimpan di fallback. Sebelumnya error diabaikan dan pesan hilang tanpa jejak.
 - EventBus: jika retry subscriber habis dan tidak ada fallback (atau `Store` gagal), error kini dikembalikan ke adapter, sehingga pesan tidak di-ACK dan ditangani mekanisme adapter (redelivery/failover, `retry_count`/`failed`). Sebelumnya pesan di-ACK dan hilang.
-- EventBus: `Emit` setelah `Close()` dalam mode worker pool kini publish secara synchronous. Sebelumnya pesan dibuang.
+- EventBus: `Emit` ke broker yang dipanggil bersamaan dengan atau setelah `Close()` dalam mode worker pool kini publish secara synchronous. Sebelumnya pesan bisa masuk ke antrian yang sudah tidak diproses dan hilang tanpa error.
+- EventBus: `Close()` kini menutup LocalBus lebih dulu (supaya pipeline local → broker tetap terkirim), aman dipanggil berulang kali, dan menggabungkan error `Disconnect` dari semua broker. Sebelumnya error named broker diabaikan.
+- EventBus: `LocalBus.Emit` setelah `Close()` mengembalikan error `localbus: closed`.
+- DB dan Redis: `Disconnect()` kini menghentikan semua subscription walaupun `ctx`-nya tidak di-cancel, menunggu handler yang sedang berjalan, dan `Subscribe` setelahnya mengembalikan error.
+- DB: model `Broker` memakai `worker_name VARCHAR(255)` dan unique index `(worker_name, topic)`. Skema yang disarankan di `docs/adapter-db.md` ikut diperbarui (opsional untuk tabel yang sudah ada).
 - `NewMessage` membuat `ID` berupa UUID v7 (sebelumnya `UnixNano` yang bisa bentrok). Menambah dependency `github.com/google/uuid`.
 
 ### Fixed
@@ -41,6 +45,15 @@ Penjelasan lengkap dan contoh penggunaan setiap rilis ada di [RELEASE.md](RELEAS
 - DB dan Redis: `Publish`/`Subscribe` sebelum `Connect()` mengembalikan error, tidak lagi panic (nil pointer).
 - RabbitMQ: `Publish` kini mengirim pesan sebagai persistent. Sebelumnya pesan non-persistent, sehingga pesan yang belum dikonsumsi hilang saat RabbitMQ restart walaupun queue-nya durable.
 - RabbitMQ: koneksi hasil reconnect yang selesai bersamaan dengan `Disconnect()` kini ditutup, tidak bocor.
+- **Security:** panic di handler subscriber (RabbitMQ, DB, Redis, dan `RetryPolicy` EventBus) kini di-recover dan diperlakukan sebagai kegagalan. Sebelumnya satu payload yang memicu panic mematikan proses; di RabbitMQ ini menjadi crash-loop tanpa batas karena `max_redelivery` tidak pernah tercapai, dan di DB seluruh batch tertahan di `processing`.
+- **Security (RabbitMQ):** nilai header `x-retry-count` / `x-failover-retries` dari publisher kini dibatasi. Nilai negatif tidak bisa lagi memberi pesan miliaran redelivery, dan penambahan tidak bisa overflow `int32`.
+- RabbitMQ: pesan yang handler-nya gagal saat shutdown bisa terduplikasi (salinan retry terkirim, lalu pesan asli juga di-requeue), karena `ctx` subscriber yang sudah di-cancel dipakai untuk republish. Republish kini memakai timeout sendiri.
+- RabbitMQ: `Publish` dengan `ctx` yang sudah kedaluwarsa tidak lagi mengirim pesan lalu mengembalikan error.
+- RabbitMQ: consumer berhenti permanen jika hanya channel-nya yang tertutup (channel exception, queue dihapus, consumer di-cancel) sementara koneksi masih hidup. Kini consumer dibuat ulang dengan backoff. Channel publish yang tertutup juga dibuka ulang, tidak lagi membuat semua `Publish` gagal sampai koneksi putus.
+- DB: registrasi worker ganda di tabel `broker` (dua instance start bersamaan) membuat setiap pesan diproses dua kali. Fan-out kini memakai `DISTINCT`, dan race di `registerWorker` ditangani.
+- DB: error di tengah proses claim tidak lagi menelantarkan pesan yang sudah di-claim di `processing` (dan memotong jatah retry-nya). Pesan itu tetap diproses, atau dikembalikan ke `pending` tanpa menambah `retry_count` saat shutdown.
+- DB: `created_at` kini diisi dari aplikasi dalam UTC, sama seperti `processing_at`. Sebelumnya memakai `now()` database yang mengikuti time zone session.
+- EventBus: `FallbackAdapter.Store` setelah retry subscriber habis kini dibatasi `Config.PublishTimeout`, bukan selalu 5 detik.
 
 ## [1.4.0] - 2026-11-28
 

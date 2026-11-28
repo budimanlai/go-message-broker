@@ -25,11 +25,12 @@ Buat dua tabel berikut sebelum menggunakan adapter ini:
 ```sql
 -- Tabel registry worker aktif per topic
 CREATE TABLE broker (
-    worker_name VARCHAR(25)  NOT NULL,
+    worker_name VARCHAR(255) NOT NULL,
     topic       VARCHAR(255) NOT NULL,
     description TEXT,
     status      VARCHAR(15)  NOT NULL DEFAULT 'active',
-    INDEX idx_broker_topic (topic)
+    INDEX idx_broker_topic (topic),
+    UNIQUE KEY idx_broker_worker_topic (worker_name, topic)
 );
 
 -- Tabel antrian pesan
@@ -47,7 +48,9 @@ CREATE TABLE broker_messages (
 );
 ```
 
-Untuk PostgreSQL, ganti `BIGINT UNSIGNED AUTO_INCREMENT` dengan `BIGSERIAL` dan `DATETIME` dengan `TIMESTAMP`.
+Untuk PostgreSQL, ganti `BIGINT UNSIGNED AUTO_INCREMENT` dengan `BIGSERIAL` dan `DATETIME` dengan `TIMESTAMP`, lalu buat index di luar `CREATE TABLE` (`CREATE INDEX ...` / `CREATE UNIQUE INDEX idx_broker_worker_topic ON broker (worker_name, topic)`).
+
+Unique index pada `broker (worker_name, topic)` mencegah registrasi ganda saat beberapa instance start bersamaan. Tanpa index ini adapter tetap aman (fan-out memakai `DISTINCT`, jadi satu `Publish` tetap menghasilkan satu pesan per `worker_name`), tapi tabel `broker` bisa berisi baris duplikat.
 
 ### Upgrade dari versi ≤ v1.4.0
 
@@ -61,6 +64,17 @@ ALTER TABLE broker_messages ADD COLUMN processing_at TIMESTAMP NULL;
 ```
 
 Deploy versi baru ke **semua instance sekaligus**. Instance versi lama tidak mengisi `processing_at`, sehingga pesan yang sedang diprosesnya tidak terlindungi timeout.
+
+Disarankan juga (tidak wajib) memperlebar `broker.worker_name` dan menambah unique index. Hapus dulu baris duplikat jika ada:
+
+```sql
+-- MySQL
+ALTER TABLE broker MODIFY worker_name VARCHAR(255) NOT NULL;
+ALTER TABLE broker ADD UNIQUE KEY idx_broker_worker_topic (worker_name, topic);
+-- PostgreSQL
+ALTER TABLE broker ALTER COLUMN worker_name TYPE VARCHAR(255);
+CREATE UNIQUE INDEX idx_broker_worker_topic ON broker (worker_name, topic);
+```
 
 Pesan lama yang sudah tertahan di `processing` sebelum upgrade (`processing_at` masih `NULL`) tidak dipulihkan otomatis. Kembalikan secara manual jika perlu:
 
@@ -198,6 +212,10 @@ pending ──► processing ──► done
 - Pesan dicoba paling banyak `max_retry + 1` kali. Setelah itu statusnya `failed` dan tidak diambil lagi. Contoh dengan `max_retry: 3`: 1 percobaan awal + 3 retry.
 - Saat diambil, `processing_at` diisi waktu sekarang (UTC). Jika pesan masih `processing` setelah `processing_timeout` (misalnya service crash di tengah proses), poller berikutnya menganggapnya gagal dengan `error_message = 'processing timeout'`, lalu mengembalikannya ke `pending` atau menandainya `failed`.
 - **Atur `processing_timeout` lebih lama dari waktu proses handler terlama.** Jika handler masih berjalan saat timeout lewat, pesan bisa diproses dua kali.
+
+- Jika handler **panic**, panic di-recover dan dihitung sebagai satu percobaan gagal (`error_message = 'handler panic: ...'`). Proses tidak mati, dan pesan lain di batch yang sama tetap diproses.
+- `Disconnect()` menghentikan semua subscription (walaupun `ctx`-nya tidak di-cancel), menunggu handler yang sedang berjalan selesai (ctx handler di-cancel), baru menutup koneksi. `Subscribe` setelah `Disconnect` mengembalikan error.
+- `created_at` dan `processing_at` sama-sama diisi dari aplikasi dalam UTC, tidak tergantung time zone database.
 
 Setiap pesan di-claim secara atomik (`UPDATE ... WHERE status = 'pending'`) sebelum diproses, jadi beberapa instance dengan `worker_name` yang sama (misalnya service yang di-scale horizontal) aman berjalan bersamaan tanpa memproses pesan yang sama dua kali.
 

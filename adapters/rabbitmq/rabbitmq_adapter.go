@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"sync"
 	"time"
 
 	broker "github.com/budimanlai/go-message-broker"
+	"github.com/budimanlai/go-message-broker/internal/safecall"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
@@ -38,6 +40,13 @@ const (
 	// failoverSuffix is appended to the consumer queue name to form the
 	// failover queue: {worker_name}.{topic}.failed
 	failoverSuffix = ".failed"
+
+	// republishTimeout bounds the copy a failed delivery is republished with
+	// (redelivery / failover). It deliberately does not use the subscriber
+	// ctx: on shutdown that ctx is already cancelled, and abandoning the
+	// confirm wait after the copy was sent would requeue the original too,
+	// duplicating the message.
+	republishTimeout = 10 * time.Second
 )
 
 type RabbitMQAdapter struct {
@@ -361,7 +370,14 @@ func (r *RabbitMQAdapter) Disconnect() error {
 }
 
 func (r *RabbitMQAdapter) Publish(ctx context.Context, topic string, msg broker.Message) error {
+	reopened := false
 	for {
+		// amqp091 ignores ctx when sending, so check it first: a publish with
+		// an expired ctx must not reach the broker and then report an error.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		r.mu.RLock()
 		ch := r.pubChannel
 		reconnected := r.reconnectedCh
@@ -393,9 +409,22 @@ func (r *RabbitMQAdapter) Publish(ctx context.Context, topic string, msg broker.
 			}
 		}
 
-		// Shared connections aren't auto-reconnected by this adapter, and
-		// non-recoverable errors shouldn't be retried.
-		if r.isShared || !isRecoverable(err) {
+		if !isRecoverable(err) {
+			return err
+		}
+
+		// A channel-level error (e.g. a channel exception) closes only the
+		// publish channel; the connection stays up and no reconnect will
+		// happen. Open a new publish channel and retry once per call.
+		if !reopened && ch.IsClosed() {
+			if rerr := r.reopenPubChannel(ch); rerr == nil {
+				reopened = true
+				continue
+			}
+		}
+
+		// Shared connections aren't auto-reconnected by this adapter.
+		if r.isShared {
 			return err
 		}
 
@@ -408,6 +437,36 @@ func (r *RabbitMQAdapter) Publish(ctx context.Context, topic string, msg broker.
 			return fmt.Errorf("broker disconnected: %w", err)
 		}
 	}
+}
+
+// reopenPubChannel replaces the closed publish channel old with a new one on
+// the current connection, if the connection is still open and no one else
+// has replaced it already.
+func (r *RabbitMQAdapter) reopenPubChannel(old *amqp.Channel) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pubChannel != old {
+		return nil // already replaced (reconnect or another publisher)
+	}
+	select {
+	case <-r.stopCh:
+		return fmt.Errorf("rabbitmq: adapter disconnected")
+	default:
+	}
+	if r.conn == nil || r.conn.IsClosed() {
+		return amqp.ErrClosed
+	}
+	ch, err := r.conn.Channel()
+	if err != nil {
+		return err
+	}
+	if err := ch.Confirm(false); err != nil {
+		_ = ch.Close()
+		return err
+	}
+	r.pubChannel = ch
+	log.Printf("[RabbitMQ] publish channel was closed, reopened it")
+	return nil
 }
 
 // waitConfirm waits for the broker's publisher confirm. A confirm that never
@@ -485,6 +544,7 @@ func (r *RabbitMQAdapter) autoRetryFailover(ctx context.Context, topic string) {
 // re-declaring the queue/binding and resuming consumption whenever the
 // underlying connection is lost and later reconnected.
 func (r *RabbitMQAdapter) consumeLoop(ctx context.Context, topic string, handler broker.Handler) {
+	delay := r.reconnectMinInterval
 	for {
 		if ctx.Err() != nil {
 			return
@@ -505,23 +565,46 @@ func (r *RabbitMQAdapter) consumeLoop(ctx context.Context, topic string, handler
 		ch, msgs, queueName, consumerTag, err := r.setupConsumer(conn, topic)
 		if err != nil {
 			log.Printf("[RabbitMQ] setup consumer for topic %q failed: %v", topic, err)
-			if !r.waitForReconnectOrDone(ctx, reconnected) {
+			if !r.waitToResume(ctx, conn, reconnected, delay) {
 				return
 			}
+			delay = min(delay*2, r.reconnectMaxInterval)
 			continue
 		}
 
 		log.Printf("[RabbitMQ] consumer started: %s", queueName)
+		delay = r.reconnectMinInterval
 		r.runConsumer(ctx, ch, msgs, consumerTag, queueName, topic, handler)
 
 		if ctx.Err() != nil {
 			return
 		}
 
-		log.Printf("[RabbitMQ] consumer %s lost connection — waiting to resume", queueName)
-		if !r.waitForReconnectOrDone(ctx, reconnected) {
+		log.Printf("[RabbitMQ] consumer %s stopped (channel or connection closed) — waiting to resume", queueName)
+		if !r.waitToResume(ctx, conn, reconnected, delay) {
 			return
 		}
+	}
+}
+
+// waitToResume waits before the consumer is set up again. When the
+// connection is gone it waits for the reconnect. When only the channel was
+// closed (channel exception, consumer cancelled by the broker, queue
+// deleted) the connection is still up and no reconnect will ever be
+// signalled, so it retries after delay instead of waiting forever.
+func (r *RabbitMQAdapter) waitToResume(ctx context.Context, conn *amqp.Connection, reconnected <-chan struct{}, delay time.Duration) bool {
+	if conn.IsClosed() {
+		return r.waitForReconnectOrDone(ctx, reconnected)
+	}
+	select {
+	case <-time.After(delay):
+		return true
+	case <-reconnected:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-r.stopCh:
+		return false
 	}
 }
 
@@ -667,8 +750,11 @@ func (r *RabbitMQAdapter) handleDelivery(ctx context.Context, ch *amqp.Channel, 
 		Timestamp: d.Timestamp,
 	}
 
-	if err := handler(ctx, m); err != nil {
-		r.handleFailure(ctx, ch, d, queueName, err)
+	// A panic is handled like an error: otherwise it would kill the process
+	// before the retry count is bumped, and the message would be redelivered
+	// and crash the restarted process again, forever.
+	if err := safecall.Handle(ctx, handler, m); err != nil {
+		r.handleFailure(ch, d, queueName, err)
 		return
 	}
 	_ = d.Ack(false)
@@ -685,7 +771,10 @@ func (r *RabbitMQAdapter) handleDelivery(ctx context.Context, ch *amqp.Channel, 
 // count straight to this consumer's own queue (default exchange, routing key
 // = queue name, so other services' queues do not get a copy) and the original
 // delivery is acked. The retried message goes to the back of the queue.
-func (r *RabbitMQAdapter) handleFailure(ctx context.Context, ch *amqp.Channel, d amqp.Delivery, queueName string, handlerErr error) {
+func (r *RabbitMQAdapter) handleFailure(ch *amqp.Channel, d amqp.Delivery, queueName string, handlerErr error) {
+	ctx, cancel := context.WithTimeout(context.Background(), republishTimeout)
+	defer cancel()
+
 	retries := retryCount(d.Headers)
 	if retries >= r.maxRedelivery {
 		if r.dropOnMaxRedelivery {
@@ -729,6 +818,10 @@ func (r *RabbitMQAdapter) handleFailure(ctx context.Context, ch *amqp.Channel, d
 // original delivery only after this returns nil, so the message always exists
 // in at least one queue.
 func republish(ctx context.Context, ch *amqp.Channel, queue string, d amqp.Delivery, headers amqp.Table) error {
+	// amqp091 ignores ctx when sending; never send a copy we will not wait for.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	conf, err := ch.PublishWithDeferredConfirmWithContext(ctx, "", queue, false, false, amqp.Publishing{
 		Headers:      headers,
 		ContentType:  d.ContentType,
@@ -814,7 +907,7 @@ func (r *RabbitMQAdapter) retryFailed(ctx context.Context, topic string, limit i
 		delete(headers, retryCountHeader)
 		delete(headers, failedReasonHeader)
 		delete(headers, failedAtHeader)
-		headers[failoverRetriesHeader] = int32(intHeader(d.Headers, failoverRetriesHeader) + 1)
+		headers[failoverRetriesHeader] = int32(min(intHeader(d.Headers, failoverRetriesHeader)+1, maxHeaderCount))
 
 		if err := republish(ctx, ch, target, d, headers); err != nil {
 			_ = d.Nack(false, true) // keep it in the failover queue
@@ -843,28 +936,41 @@ func failedAt(h amqp.Table) (time.Time, bool) {
 // retryCount reads the x-retry-count header.
 func retryCount(h amqp.Table) int { return intHeader(h, retryCountHeader) }
 
-// intHeader reads an integer header, accepting any integer type a publisher
-// (or another AMQP client) might have used. Missing or non-integer: 0.
+// maxHeaderCount caps counters read from headers so that incrementing them
+// and storing them as int32 can never overflow.
+const maxHeaderCount = math.MaxInt32 - 1
+
+// intHeader reads a counter header, accepting any integer type a publisher
+// (or another AMQP client) might have used. Headers can come from any
+// publisher, so the value is clamped to [0, maxHeaderCount]: a negative
+// x-retry-count must not buy a message billions of extra redeliveries.
+// Missing or non-integer: 0.
 func intHeader(h amqp.Table, key string) int {
+	var n int64
 	switch v := h[key].(type) {
 	case int:
-		return v
+		n = int64(v)
 	case int8:
-		return int(v)
+		n = int64(v)
 	case int16:
-		return int(v)
+		n = int64(v)
 	case int32:
-		return int(v)
+		n = int64(v)
 	case int64:
-		return int(v)
+		n = v
 	case uint8:
-		return int(v)
+		n = int64(v)
 	case uint16:
-		return int(v)
+		n = int64(v)
 	case uint32:
-		return int(v)
+		n = int64(v)
+	case uint64:
+		if v > maxHeaderCount {
+			return maxHeaderCount
+		}
+		n = int64(v)
 	}
-	return 0
+	return int(max(0, min(n, maxHeaderCount)))
 }
 
 func init() {

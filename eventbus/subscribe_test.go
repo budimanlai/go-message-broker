@@ -95,7 +95,7 @@ func TestRetry_DelayStopsOnContextCancel(t *testing.T) {
 	h := applyRetry(func(context.Context, Message) error {
 		calls++
 		return errors.New("fail")
-	}, &RetryPolicy{MaxRetry: 5, Delay: time.Hour}, &FallbackConfig{Adapter: fb}, "t")
+	}, &RetryPolicy{MaxRetry: 5, Delay: time.Hour}, &FallbackConfig{Adapter: fb}, "t", 0)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
@@ -143,7 +143,7 @@ func TestEmit_PublishOK_NoError(t *testing.T) {
 
 func TestRetry_FallbackStoreFails_ReturnsError(t *testing.T) {
 	h := applyRetry(func(context.Context, Message) error { return errors.New("fail") },
-		&RetryPolicy{MaxRetry: 1}, &FallbackConfig{Adapter: failingFallback{}}, "t")
+		&RetryPolicy{MaxRetry: 1}, &FallbackConfig{Adapter: failingFallback{}}, "t", 0)
 	if err := h(context.Background(), Message{}); err == nil {
 		t.Error("expected an error so the broker keeps the message")
 	}

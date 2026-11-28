@@ -181,8 +181,10 @@ Topics: map[string]eventbus.TopicConfig{
 | `MaxRetry` | Jumlah retry setelah attempt pertama. Total attempt = `MaxRetry + 1` |
 | `Delay` | Jeda antar attempt. `0` berarti retry langsung tanpa jeda |
 
+Handler yang panic dihitung sebagai satu attempt gagal, jadi tetap di-retry dan diteruskan ke fallback.
+
 Perilaku saat semua attempt habis:
-- Jika `FallbackConfig` dikonfigurasi dan `Store` berhasil, broker menerima ACK. Tanggung jawab atas pesan berpindah ke fallback.
+- Jika `FallbackConfig` dikonfigurasi dan `Store` berhasil (dibatasi `Config.PublishTimeout`), broker menerima ACK. Tanggung jawab atas pesan berpindah ke fallback.
 - Jika tidak ada fallback, atau `Store` gagal, error dikembalikan ke adapter broker sehingga **pesan tidak di-ACK dan tidak hilang**. Adapter lalu menanganinya sesuai mekanismenya sendiri: RabbitMQ dengan redelivery lalu failover queue, DB dengan `retry_count` lalu status `failed`. Redis Pub/Sub tidak punya mekanisme ini, jadi pesannya hanya di-log.
 
 ---
@@ -276,6 +278,7 @@ Ketika `WorkerPool > 0`, EventBus membuat `LocalBus` dengan worker pool dan buff
 - Jika buffer penuh saat `Emit`, akan mengembalikan error `"localbus buffer full for topic: ..."`.
 - Jika handler panic, panic di-recover dan pesan berikutnya tetap diproses.
 - Saat `Close()`, pesan yang masih ada di buffer diselesaikan sebelum goroutine berhenti.
+- `Emit` setelah `Close()` mengembalikan error `localbus: closed`, tidak lagi memasukkan pesan ke buffer yang tidak akan diproses.
 
 ---
 
@@ -303,11 +306,13 @@ eb.Close()
 ```
 
 Urutan shutdown:
-1. Batalkan context internal → semua consumer broker berhenti.
-2. Tunggu broadcast worker selesai (`broadcastWg.Wait()`).
-3. Drain sisa antrian broadcast secara synchronous.
-4. Tutup LocalBus → drain buffer lokal → goroutine worker berhenti.
-5. Panggil `Disconnect` pada semua broker (dengan dedup untuk adapter yang di-share).
+1. Tutup LocalBus → drain buffer lokal → goroutine worker berhenti. Ini dilakukan pertama karena handler lokal sering meneruskan pesan ke broker (pipeline), dan publish itu harus tetap terkirim.
+2. Batalkan context internal → semua consumer broker berhenti.
+3. Tunggu broadcast worker selesai (`broadcastWg.Wait()`).
+4. Drain sisa antrian broadcast secara synchronous.
+5. Panggil `Disconnect` pada semua broker (dengan dedup untuk adapter yang di-share). Error dari semua broker digabung (`errors.Join`).
+
+`Close` aman dipanggil lebih dari sekali; panggilan berikutnya mengembalikan hasil panggilan pertama. `Emit` ke broker yang dipanggil bersamaan dengan atau setelah `Close` dikirim secara synchronous, jadi pesan tidak tertinggal di antrian worker pool.
 
 ---
 

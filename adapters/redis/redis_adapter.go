@@ -8,6 +8,7 @@ import (
 	"time"
 
 	broker "github.com/budimanlai/go-message-broker"
+	"github.com/budimanlai/go-message-broker/internal/safecall"
 	"github.com/go-redis/redis/v8"
 )
 
@@ -28,9 +29,20 @@ type RedisAdapter struct {
 	// concurrency is the number of goroutines processing messages per
 	// subscription. 1 processes messages one at a time, in order.
 	concurrency int
+
+	// stopCh is closed by Disconnect to stop every subscription; subWg
+	// tracks them so Disconnect waits for in-flight handlers and closes
+	// their PubSub connections.
+	stopMu  sync.Mutex
+	stopped bool
+	stopCh  chan struct{}
+	subWg   sync.WaitGroup
 }
 
-var errNotConnected = errors.New("redis: adapter not connected, call Connect first")
+var (
+	errNotConnected = errors.New("redis: adapter not connected, call Connect first")
+	errDisconnected = errors.New("redis: adapter disconnected")
+)
 
 // Ensure RedisAdapter implements broker.Broker
 var _ broker.Broker = (*RedisAdapter)(nil)
@@ -52,6 +64,7 @@ func NewRedisAdapter(config map[string]interface{}) (broker.Broker, error) {
 			isShared:            true,
 			healthCheckInterval: healthCheckInterval,
 			concurrency:         concurrency,
+			stopCh:              make(chan struct{}),
 		}, nil
 	}
 
@@ -87,6 +100,7 @@ func NewRedisAdapter(config map[string]interface{}) (broker.Broker, error) {
 		opts:                opts,
 		healthCheckInterval: healthCheckInterval,
 		concurrency:         concurrency,
+		stopCh:              make(chan struct{}),
 	}, nil
 }
 
@@ -112,7 +126,17 @@ func (r *RedisAdapter) Client() *redis.Client {
 	return r.client
 }
 
+// Disconnect stops all subscriptions (waiting for in-flight handlers, whose
+// ctx is cancelled) and closes the client unless it is shared.
 func (r *RedisAdapter) Disconnect() error {
+	r.stopMu.Lock()
+	if !r.stopped {
+		r.stopped = true
+		close(r.stopCh)
+	}
+	r.stopMu.Unlock()
+	r.subWg.Wait()
+
 	if r.isShared {
 		return nil
 	}
@@ -142,11 +166,38 @@ func (r *RedisAdapter) Subscribe(ctx context.Context, topic string, handler brok
 	if r.client == nil {
 		return errNotConnected
 	}
+	// Register with subWg under stopMu so Disconnect either sees this
+	// subscription (and waits for it) or this call sees the disconnect.
+	r.stopMu.Lock()
+	if r.stopped {
+		r.stopMu.Unlock()
+		return errDisconnected
+	}
+	r.subWg.Add(1)
+	r.stopMu.Unlock()
+	registered := false
+	defer func() {
+		if !registered {
+			r.subWg.Done()
+		}
+	}()
+
+	// Stop on ctx cancellation or Disconnect, whichever comes first.
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-r.stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
 	pubsub := r.client.Subscribe(ctx, topic)
 
 	// Wait for confirmation that subscription is created
 	if _, err := pubsub.Receive(ctx); err != nil {
 		_ = pubsub.Close()
+		cancel()
 		return err
 	}
 
@@ -154,7 +205,10 @@ func (r *RedisAdapter) Subscribe(ctx context.Context, topic string, handler brok
 
 	// Dispatch messages to r.concurrency worker goroutines; with
 	// concurrency 1 they are handled one at a time, in arrival order.
+	registered = true
 	go func() {
+		defer r.subWg.Done()
+		defer cancel()
 		defer func() {
 			_ = pubsub.Close()
 		}()
@@ -171,7 +225,7 @@ func (r *RedisAdapter) Subscribe(ctx context.Context, topic string, handler brok
 						Payload: []byte(msg.Payload),
 						Headers: make(map[string]string),
 					}
-					if err := handler(ctx, m); err != nil {
+					if err := safecall.Handle(ctx, handler, m); err != nil {
 						log.Printf("[Redis] handler error on topic %s: %v", topic, err)
 					}
 				}

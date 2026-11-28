@@ -17,7 +17,7 @@ func TestRetry_NilPolicy(t *testing.T) {
 		return wantErr
 	}
 
-	wrapped := applyRetry(handler, nil, nil, "test")
+	wrapped := applyRetry(handler, nil, nil, "test", 0)
 
 	msg := broker.NewMessage("test", []byte(`{}`))
 	err := wrapped(context.Background(), msg)
@@ -39,7 +39,7 @@ func TestRetry_SuccessFirstAttempt(t *testing.T) {
 	}
 
 	policy := &RetryPolicy{MaxRetry: 3}
-	wrapped := applyRetry(handler, policy, nil, "test")
+	wrapped := applyRetry(handler, policy, nil, "test", 0)
 
 	msg := broker.NewMessage("test", []byte(`{}`))
 	err := wrapped(context.Background(), msg)
@@ -64,7 +64,7 @@ func TestRetry_SuccessOnRetry(t *testing.T) {
 	}
 
 	policy := &RetryPolicy{MaxRetry: 3}
-	wrapped := applyRetry(handler, policy, nil, "test")
+	wrapped := applyRetry(handler, policy, nil, "test", 0)
 
 	msg := broker.NewMessage("test", []byte(`{}`))
 	err := wrapped(context.Background(), msg)
@@ -90,7 +90,7 @@ func TestRetry_Exhausted_CallsFallback(t *testing.T) {
 	// MaxRetry=2 → total 3 attempts (attempt 0, 1, 2)
 	policy := &RetryPolicy{MaxRetry: 2}
 
-	wrapped := applyRetry(handler, policy, &FallbackConfig{Adapter: fallback}, "order.created")
+	wrapped := applyRetry(handler, policy, &FallbackConfig{Adapter: fallback}, "order.created", 0)
 
 	msg := broker.NewMessage("order.created", []byte(`{"id":1}`))
 	err := wrapped(context.Background(), msg)
@@ -125,7 +125,7 @@ func TestRetry_Exhausted_NoFallback(t *testing.T) {
 	}
 
 	policy := &RetryPolicy{MaxRetry: 1}
-	wrapped := applyRetry(handler, policy, nil, "test")
+	wrapped := applyRetry(handler, policy, nil, "test", 0)
 
 	msg := broker.NewMessage("test", []byte(`{}`))
 
@@ -154,7 +154,7 @@ func TestRetry_MaxRetryZero(t *testing.T) {
 
 	// MaxRetry <= 0 → applyRetry mengembalikan handler original tanpa wrapping
 	policy := &RetryPolicy{MaxRetry: 0}
-	wrapped := applyRetry(handler, policy, nil, "test")
+	wrapped := applyRetry(handler, policy, nil, "test", 0)
 
 	msg := broker.NewMessage("test", []byte(`{}`))
 	err := wrapped(context.Background(), msg)

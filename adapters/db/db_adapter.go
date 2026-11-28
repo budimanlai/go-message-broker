@@ -9,6 +9,7 @@ import (
 	"time"
 
 	broker "github.com/budimanlai/go-message-broker"
+	"github.com/budimanlai/go-message-broker/internal/safecall"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -29,6 +30,14 @@ type DBAdapter struct {
 	// before it is considered abandoned (e.g. the worker crashed) and is
 	// put back to "pending" (or "failed" once retries are exhausted).
 	processingTimeout time.Duration
+
+	// stopCh is closed by Disconnect to stop every subscription; subWg
+	// tracks them so Disconnect can wait for in-flight handlers before the
+	// connection is closed.
+	stopMu  sync.Mutex
+	stopped bool
+	stopCh  chan struct{}
+	subWg   sync.WaitGroup
 }
 
 const (
@@ -82,6 +91,7 @@ func NewDBAdapter(config map[string]interface{}) (broker.Broker, error) {
 		poolLimit:         poolLimit,
 		maxRetry:          maxRetry,
 		processingTimeout: processingTimeout,
+		stopCh:            make(chan struct{}),
 	}
 
 	if dbInstance, ok := config["db_instance"].(*gorm.DB); ok {
@@ -142,7 +152,18 @@ func (d *DBAdapter) DB() *gorm.DB {
 	return d.db
 }
 
+// Disconnect stops all subscriptions, waits for the messages they are
+// processing to finish (their handlers' ctx is cancelled), then closes the
+// connection unless it is shared.
 func (d *DBAdapter) Disconnect() error {
+	d.stopMu.Lock()
+	if !d.stopped {
+		d.stopped = true
+		close(d.stopCh)
+	}
+	d.stopMu.Unlock()
+	d.subWg.Wait()
+
 	if d.isShared {
 		return nil
 	}
@@ -156,7 +177,10 @@ func (d *DBAdapter) Disconnect() error {
 	return nil
 }
 
-var errNotConnected = errors.New("db: adapter not connected, call Connect first")
+var (
+	errNotConnected = errors.New("db: adapter not connected, call Connect first")
+	errDisconnected = errors.New("db: adapter disconnected")
+)
 
 func (d *DBAdapter) Publish(ctx context.Context, topic string, msg broker.Message) error {
 	if d.db == nil {
@@ -166,15 +190,19 @@ func (d *DBAdapter) Publish(ctx context.Context, topic string, msg broker.Messag
 
 	// Optimized fan-out using single SQL query.
 	// We use table alias 'b' to avoid any ambiguity.
+	// DISTINCT: one message per (worker_name, topic) even if the broker
+	// table holds duplicate registrations (e.g. two instances registered at
+	// the same time on a table without a unique index); otherwise every
+	// message would be processed once per duplicate row.
+	// created_at comes from Go (UTC) like processing_at, not the database's
+	// now(), so both columns use the same time zone.
 	query := `
 		INSERT INTO broker_messages (worker_name, topic, payload, status, created_at, retry_count)
-		SELECT b.worker_name, b.topic, ?, 'pending', now(), 0
-		FROM broker b
-		WHERE b.topic = ? AND b.status = 'active'
+		SELECT w.worker_name, w.topic, ?, 'pending', ?, 0
+		FROM (SELECT DISTINCT b.worker_name, b.topic FROM broker b WHERE b.topic = ? AND b.status = 'active') w
 	`
 
-	// Note: We use explicit column selection instead of * to be safe
-	result := d.db.WithContext(ctx).Exec(query, payload, topic)
+	result := d.db.WithContext(ctx).Exec(query, payload, now(), topic)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -190,13 +218,42 @@ func (d *DBAdapter) Subscribe(ctx context.Context, topic string, handler broker.
 	if d.db == nil {
 		return errNotConnected
 	}
+	// Register with subWg under stopMu so Disconnect either sees this
+	// subscription (and waits for it) or this call sees the disconnect.
+	d.stopMu.Lock()
+	if d.stopped {
+		d.stopMu.Unlock()
+		return errDisconnected
+	}
+	d.subWg.Add(1)
+	d.stopMu.Unlock()
+	registered := false
+	defer func() {
+		if !registered {
+			d.subWg.Done()
+		}
+	}()
 	// Auto-register this worker for the topic if not exists
 	err := d.registerWorker(ctx, topic)
 	if err != nil {
 		return fmt.Errorf("failed to register worker: %w", err)
 	}
 
+	// Stop on ctx cancellation or Disconnect, whichever comes first; the
+	// derived ctx is what handlers see, so they are cancelled either way.
+	ctx, cancel := context.WithCancel(ctx)
 	go func() {
+		select {
+		case <-d.stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	registered = true
+	go func() {
+		defer d.subWg.Done()
+		defer cancel()
 		// Use configured poll interval
 		ticker := time.NewTicker(d.pollInterval)
 		defer ticker.Stop()
@@ -225,9 +282,21 @@ func (d *DBAdapter) registerWorker(ctx context.Context, topic string) error {
 		Status:     "active",
 	}
 
-	return d.db.WithContext(ctx).
+	err := d.db.WithContext(ctx).
 		Where(Broker{WorkerName: d.workerName, Topic: topic}).
 		FirstOrCreate(&b).Error
+	if err != nil {
+		// FirstOrCreate is not atomic: another instance may have inserted
+		// the same row between our SELECT and INSERT, which fails on a
+		// unique index. The registration exists then, which is all we need.
+		var n int64
+		if cerr := d.db.WithContext(ctx).Model(&Broker{}).
+			Where("worker_name = ? AND topic = ?", d.workerName, topic).
+			Count(&n).Error; cerr == nil && n > 0 {
+			return nil
+		}
+	}
+	return err
 }
 
 // now returns the current time in UTC. All timestamps the adapter writes and
@@ -289,18 +358,32 @@ func (d *DBAdapter) poll(ctx context.Context, topic string, handler broker.Handl
 	// the conditional UPDATE guarantees only one of them wins each row, so a
 	// message is never processed twice.
 	claimed := messages[:0]
+	var claimErr error
 	for _, m := range messages {
 		res := d.db.WithContext(ctx).Model(&BrokerMessage{}).
 			Where("id = ? AND status = ?", m.ID, statusPending).
 			Updates(map[string]interface{}{"status": statusProcessing, "processing_at": now()})
 		if res.Error != nil {
-			return res.Error
+			// Do not abandon the rows already claimed: they would sit in
+			// "processing" until processing_timeout and lose a retry
+			// without ever being handled.
+			claimErr = res.Error
+			break
 		}
 		if res.RowsAffected == 1 {
 			claimed = append(claimed, m)
 		}
 	}
 	messages = claimed
+
+	if claimErr != nil && ctx.Err() != nil {
+		// Shutting down: hand the claimed rows back untouched (no retry
+		// used) instead of running handlers with a cancelled ctx.
+		for _, m := range messages {
+			d.releaseClaim(m.ID)
+		}
+		return claimErr
+	}
 
 	// 3. Process messages
 	var wg sync.WaitGroup
@@ -318,8 +401,9 @@ func (d *DBAdapter) poll(ctx context.Context, topic string, handler broker.Handl
 				brokerMsg.Payload = []byte(*msg.Payload)
 			}
 
-			// Call the handler
-			if err := handler(ctx, brokerMsg); err != nil {
+			// Call the handler (a panic counts as a failed attempt instead of
+			// crashing the process and leaving the batch in "processing").
+			if err := safecall.Handle(ctx, handler, brokerMsg); err != nil {
 				log.Printf("Handler failed for message ID %d: %v", msg.ID, err)
 				// Increment retry count
 				d.incrementRetry(context.Background(), msg.ID, err.Error())
@@ -333,7 +417,20 @@ func (d *DBAdapter) poll(ctx context.Context, topic string, handler broker.Handl
 	// Wait for all goroutines in this batch to complete
 	wg.Wait()
 
-	return nil
+	return claimErr
+}
+
+// releaseClaim puts a claimed message back to pending without counting an
+// attempt. It uses its own ctx because it runs when the poll ctx is done.
+func (d *DBAdapter) releaseClaim(id uint) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := d.db.WithContext(ctx).Model(&BrokerMessage{}).
+		Where("id = ? AND status = ?", id, statusProcessing).
+		Updates(map[string]interface{}{"status": statusPending, "processing_at": nil}).Error
+	if err != nil {
+		log.Printf("DB release claim for message ID %d failed: %v", id, err)
+	}
 }
 
 func (d *DBAdapter) updateStatus(ctx context.Context, id uint, status string, errorMsg string) {

@@ -132,7 +132,9 @@ Catatan:
 - Subscribe berjalan di goroutine terpisah.
 - Pesan diproses **paralel** oleh `concurrency` goroutine. Urutan pemrosesan tidak terjamin, dan handler harus aman dipanggil dari banyak goroutine sekaligus. Set `concurrency: 1` jika butuh urutan.
 - Saat `ctx` di-cancel, subscriber menunggu handler yang sedang berjalan selesai sebelum menutup subscription.
+- `Disconnect()` menghentikan semua subscription (walaupun `ctx`-nya tidak di-cancel) dan menunggu handler yang sedang berjalan selesai, termasuk pada mode shared client. `Subscribe` setelah `Disconnect` mengembalikan error.
 - Tidak ada retry — jika handler error, pesan dilewati dan error di-log.
+- Jika handler **panic**, panic di-recover dan diperlakukan seperti error. Proses tidak mati.
 - **Tidak ada durability.** Pesan hanya diterima oleh subscriber yang sedang aktif saat pesan dikirim. Pesan yang dikirim saat worker mati, sedang reconnect, atau sedang restart **hilang**. Handler yang gagal juga tidak dicoba ulang. Untuk data yang tidak boleh hilang (pembayaran, order), gunakan adapter RabbitMQ atau DB.
 
 ## Wire Format

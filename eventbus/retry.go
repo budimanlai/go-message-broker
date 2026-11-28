@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/budimanlai/go-message-broker/internal/safecall"
 )
 
 // RetryPolicy defines how many times a handler is retried on failure.
@@ -27,14 +29,17 @@ type RetryPolicy struct {
 // message could not be stored, the error is returned so the broker adapter
 // keeps the message (RabbitMQ redelivery / failover queue, DB retry/failed
 // status) instead of it being acked and lost.
-func applyRetry(handler Handler, policy *RetryPolicy, fallback *FallbackConfig, topic string) Handler {
+//
+// A panicking handler counts as a failed attempt. storeTimeout bounds the
+// FallbackAdapter.Store call (Config.PublishTimeout).
+func applyRetry(handler Handler, policy *RetryPolicy, fallback *FallbackConfig, topic string, storeTimeout time.Duration) Handler {
 	if policy == nil || policy.MaxRetry <= 0 {
 		return handler
 	}
 	return func(ctx context.Context, msg Message) error {
 		var lastErr error
 		for attempt := 0; attempt <= policy.MaxRetry; attempt++ {
-			if lastErr = handler(ctx, msg); lastErr == nil {
+			if lastErr = safecall.Handle(ctx, handler, msg); lastErr == nil {
 				return nil
 			}
 			if policy.Delay > 0 && attempt < policy.MaxRetry {
@@ -54,7 +59,10 @@ func applyRetry(handler Handler, policy *RetryPolicy, fallback *FallbackConfig, 
 		}
 		// Background context: ctx may already be cancelled (shutdown), and
 		// the message must still be stored.
-		storeCtx, cancel := context.WithTimeout(context.Background(), defaultPublishTimeout)
+		if storeTimeout <= 0 {
+			storeTimeout = defaultPublishTimeout
+		}
+		storeCtx, cancel := context.WithTimeout(context.Background(), storeTimeout)
 		defer cancel()
 		if err := fallback.Adapter.Store(storeCtx, FailedPublish{
 			Topic:   topic,

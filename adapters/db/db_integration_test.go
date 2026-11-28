@@ -27,7 +27,7 @@ import (
 var ddl = map[string][]string{
 	"mysql": {
 		`CREATE TABLE IF NOT EXISTS broker (
-			worker_name VARCHAR(25) NOT NULL, topic VARCHAR(255) NOT NULL,
+			worker_name VARCHAR(255) NOT NULL, topic VARCHAR(255) NOT NULL,
 			description TEXT, status VARCHAR(15) NOT NULL DEFAULT 'active',
 			INDEX idx_broker_topic (topic))`,
 		`CREATE TABLE IF NOT EXISTS broker_messages (
@@ -40,7 +40,7 @@ var ddl = map[string][]string{
 	},
 	"postgres": {
 		`CREATE TABLE IF NOT EXISTS broker (
-			worker_name VARCHAR(25) NOT NULL, topic VARCHAR(255) NOT NULL,
+			worker_name VARCHAR(255) NOT NULL, topic VARCHAR(255) NOT NULL,
 			description TEXT, status VARCHAR(15) NOT NULL DEFAULT 'active')`,
 		`CREATE TABLE IF NOT EXISTS broker_messages (
 			id BIGSERIAL PRIMARY KEY,
@@ -70,7 +70,7 @@ func targets(t *testing.T) []target {
 
 func uniq(prefix string) string { return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano()) }
 
-// shortWorker keeps worker names within the broker.worker_name VARCHAR(25).
+// shortWorker returns a unique, short worker name (old schemas used VARCHAR(25)).
 func shortWorker(prefix string) string {
 	return fmt.Sprintf("%s%d", prefix, time.Now().UnixNano()%1e12)
 }

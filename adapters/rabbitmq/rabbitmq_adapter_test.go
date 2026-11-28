@@ -3,6 +3,7 @@ package rabbitmq
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -69,6 +70,13 @@ func TestRetryCount(t *testing.T) {
 		{"int", amqp.Table{retryCountHeader: 1}, 1},
 		{"uint8", amqp.Table{retryCountHeader: uint8(3)}, 3},
 		{"wrong type", amqp.Table{retryCountHeader: "2"}, 0},
+		// Headers come from any publisher: clamp so a forged value cannot
+		// buy extra redeliveries or overflow int32 when incremented.
+		{"negative", amqp.Table{retryCountHeader: int32(math.MinInt32)}, 0},
+		{"negative int64", amqp.Table{retryCountHeader: int64(-5)}, 0},
+		{"huge int64", amqp.Table{retryCountHeader: int64(math.MaxInt64)}, maxHeaderCount},
+		{"huge uint64", amqp.Table{retryCountHeader: uint64(math.MaxUint64)}, maxHeaderCount},
+		{"max int32", amqp.Table{retryCountHeader: int32(math.MaxInt32)}, maxHeaderCount},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
