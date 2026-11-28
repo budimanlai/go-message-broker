@@ -42,11 +42,33 @@ CREATE TABLE broker_messages (
     retry_count   INT             NOT NULL DEFAULT 0,
     error_message TEXT,
     created_at    DATETIME        NOT NULL,
+    processing_at DATETIME        NULL,
     INDEX idx_bm_topic_worker_status (topic, worker_name, status)
 );
 ```
 
 Untuk PostgreSQL, ganti `BIGINT UNSIGNED AUTO_INCREMENT` dengan `BIGSERIAL` dan `DATETIME` dengan `TIMESTAMP`.
+
+### Upgrade dari versi ≤ v1.4.0
+
+Kolom `processing_at` wajib ada mulai versi ini. Tambahkan sebelum deploy:
+
+```sql
+-- MySQL
+ALTER TABLE broker_messages ADD COLUMN processing_at DATETIME NULL;
+-- PostgreSQL
+ALTER TABLE broker_messages ADD COLUMN processing_at TIMESTAMP NULL;
+```
+
+Deploy versi baru ke **semua instance sekaligus**. Instance versi lama tidak mengisi `processing_at`, sehingga pesan yang sedang diprosesnya tidak terlindungi timeout.
+
+Pesan lama yang sudah tertahan di `processing` sebelum upgrade (`processing_at` masih `NULL`) tidak dipulihkan otomatis. Kembalikan secara manual jika perlu:
+
+```sql
+UPDATE broker_messages SET status = 'pending' WHERE status = 'processing' AND processing_at IS NULL;
+```
+
+Perlu diketahui juga: pesan lama yang berstatus `pending` dengan `retry_count = max_retry` akan mendapat satu percobaan lagi, karena arti `max_retry` berubah (lihat [Alur Status Pesan](#alur-status-pesan)).
 
 ## Instalasi Dependency
 
@@ -66,7 +88,8 @@ go get gorm.io/driver/postgres # untuk PostgreSQL
 | `pool_limit` | `int` | `10` | Jumlah pesan yang diambil dan diproses per polling |
 | `poll_interval` | `time.Duration` | `2s` | Interval antar polling |
 | `poll_interval_ms` | `int` | — | Alternatif poll_interval dalam milidetik |
-| `max_retry` | `int` | `3` | Maksimal retry sebelum pesan dianggap gagal |
+| `max_retry` | `int` | `3` | Berapa kali pesan dicoba ulang setelah gagal. Total percobaan maksimal `max_retry + 1`, lalu status menjadi `failed` |
+| `processing_timeout` | `time.Duration` | `5m` | Batas waktu pesan boleh berada di status `processing`. Lewat dari itu, pesan dianggap ditinggal (worker crash) dan diambil ulang |
 | `db_instance` | `*gorm.DB` | — | Gunakan koneksi GORM yang sudah ada (shared connection) |
 
 ## Penggunaan Dasar
@@ -165,11 +188,20 @@ Catatan:
 
 ```
 pending ──► processing ──► done
-                │
-                └──► pending (retry, jika retry_count < max_retry)
+   ▲            │
+   │            ├──► pending  (handler error / timeout, jika retry_count ≤ max_retry)
+   └────────────┘
+                └──► failed   (handler error / timeout, jika retry_count > max_retry)
 ```
 
-Pesan yang telah mencapai `retry_count >= max_retry` tidak lagi diambil oleh poller (dikecualikan oleh WHERE clause), namun statusnya tetap `pending` di database — tidak berubah menjadi `failed`. Ini memudahkan debugging karena baris masih terlihat, tapi perlu diperhatikan agar tabel tidak menumpuk baris yang tidak terproses.
+- Setiap kegagalan menambah `retry_count` dan mengisi `error_message`.
+- Pesan dicoba paling banyak `max_retry + 1` kali. Setelah itu statusnya `failed` dan tidak diambil lagi. Contoh dengan `max_retry: 3`: 1 percobaan awal + 3 retry.
+- Saat diambil, `processing_at` diisi waktu sekarang (UTC). Jika pesan masih `processing` setelah `processing_timeout` (misalnya service crash di tengah proses), poller berikutnya menganggapnya gagal dengan `error_message = 'processing timeout'`, lalu mengembalikannya ke `pending` atau menandainya `failed`.
+- **Atur `processing_timeout` lebih lama dari waktu proses handler terlama.** Jika handler masih berjalan saat timeout lewat, pesan bisa diproses dua kali.
+
+Setiap pesan di-claim secara atomik (`UPDATE ... WHERE status = 'pending'`) sebelum diproses, jadi beberapa instance dengan `worker_name` yang sama (misalnya service yang di-scale horizontal) aman berjalan bersamaan tanpa memproses pesan yang sama dua kali.
+
+Baris berstatus `done` dan `failed` tidak dihapus otomatis. Bersihkan secara berkala sesuai kebutuhan, misalnya `DELETE FROM broker_messages WHERE status IN ('done','failed') AND created_at < NOW() - INTERVAL 30 DAY` (MySQL).
 
 ## Fan-out ke Beberapa Service
 

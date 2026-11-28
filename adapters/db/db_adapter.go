@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -23,7 +24,21 @@ type DBAdapter struct {
 	pollInterval time.Duration
 	poolLimit    int
 	maxRetry     int
+
+	// processingTimeout is how long a message may stay in "processing"
+	// before it is considered abandoned (e.g. the worker crashed) and is
+	// put back to "pending" (or "failed" once retries are exhausted).
+	processingTimeout time.Duration
 }
+
+const (
+	statusPending    = "pending"
+	statusProcessing = "processing"
+	statusDone       = "done"
+	statusFailed     = "failed"
+
+	defaultProcessingTimeout = 5 * time.Minute
+)
 
 // Ensure DBAdapter implements broker.Broker
 var _ broker.Broker = (*DBAdapter)(nil)
@@ -48,17 +63,25 @@ func NewDBAdapter(config map[string]interface{}) (broker.Broker, error) {
 		poolLimit = limit
 	}
 
-	// Default max retry to 3
+	// max_retry is the number of retries after the first failed attempt,
+	// so a message is attempted at most max_retry+1 times before it is
+	// marked "failed". Default 3.
 	maxRetry := 3
 	if retry, ok := config["max_retry"].(int); ok && retry >= 0 {
 		maxRetry = retry
 	}
 
+	processingTimeout := defaultProcessingTimeout
+	if v, ok := config["processing_timeout"].(time.Duration); ok && v > 0 {
+		processingTimeout = v
+	}
+
 	adapter := &DBAdapter{
-		workerName:   workerName,
-		pollInterval: pollInterval,
-		poolLimit:    poolLimit,
-		maxRetry:     maxRetry,
+		workerName:        workerName,
+		pollInterval:      pollInterval,
+		poolLimit:         poolLimit,
+		maxRetry:          maxRetry,
+		processingTimeout: processingTimeout,
 	}
 
 	if dbInstance, ok := config["db_instance"].(*gorm.DB); ok {
@@ -133,7 +156,12 @@ func (d *DBAdapter) Disconnect() error {
 	return nil
 }
 
+var errNotConnected = errors.New("db: adapter not connected, call Connect first")
+
 func (d *DBAdapter) Publish(ctx context.Context, topic string, msg broker.Message) error {
+	if d.db == nil {
+		return errNotConnected
+	}
 	payload := string(msg.Payload)
 
 	// Optimized fan-out using single SQL query.
@@ -159,6 +187,9 @@ func (d *DBAdapter) Publish(ctx context.Context, topic string, msg broker.Messag
 }
 
 func (d *DBAdapter) Subscribe(ctx context.Context, topic string, handler broker.Handler) error {
+	if d.db == nil {
+		return errNotConnected
+	}
 	// Auto-register this worker for the topic if not exists
 	err := d.registerWorker(ctx, topic)
 	if err != nil {
@@ -199,15 +230,49 @@ func (d *DBAdapter) registerWorker(ctx context.Context, topic string) error {
 		FirstOrCreate(&b).Error
 }
 
+// now returns the current time in UTC. All timestamps the adapter writes and
+// compares (processing_at) go through here so they are consistent regardless
+// of the database/driver time zone settings.
+func now() time.Time { return time.Now().UTC() }
+
+// failOrRetrySQL sets status to failed once the retry budget is exhausted,
+// otherwise back to pending. It must be the first SET assignment: MySQL
+// evaluates assignments left to right (later ones see updated values) while
+// PostgreSQL always uses the old row, so keeping it before
+// "retry_count = retry_count + 1" makes both read the old retry_count.
+const failOrRetrySQL = "status = CASE WHEN retry_count + 1 > ? THEN '" + statusFailed + "' ELSE '" + statusPending + "' END"
+
+// recoverStale returns messages stuck in "processing" longer than
+// processingTimeout (their worker most likely crashed) to "pending", or marks
+// them "failed" when they have no retries left. The timeout counts as a
+// failed attempt so a message that crashes the worker every time cannot loop
+// forever.
+func (d *DBAdapter) recoverStale(ctx context.Context, topic string) error {
+	res := d.db.WithContext(ctx).Exec(
+		"UPDATE broker_messages SET "+failOrRetrySQL+", retry_count = retry_count + 1, error_message = ? "+
+			"WHERE topic = ? AND worker_name = ? AND status = ? AND processing_at < ?",
+		d.maxRetry, "processing timeout", topic, d.workerName, statusProcessing, now().Add(-d.processingTimeout),
+	)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected > 0 {
+		log.Printf("DB: recovered %d message(s) stuck in processing for topic '%s'", res.RowsAffected, topic)
+	}
+	return nil
+}
+
 func (d *DBAdapter) poll(ctx context.Context, topic string, handler broker.Handler) error {
+	if err := d.recoverStale(ctx, topic); err != nil {
+		return err
+	}
+
 	// 1. Fetch pending messages FOR THIS WORKER
-	// Also filter by retry_count < maxRetry
 	var messages []BrokerMessage
 
-	// Transaction to safely pick up messages
-	// Ideally we would lock rows (FOR UPDATE), but keeping it simple with GORM first.
 	result := d.db.WithContext(ctx).
-		Where("topic = ? AND worker_name = ? AND status = ? AND retry_count < ?", topic, d.workerName, "pending", d.maxRetry).
+		Where("topic = ? AND worker_name = ? AND status = ? AND retry_count <= ?", topic, d.workerName, statusPending, d.maxRetry).
+		Order("id").
 		Limit(d.poolLimit).
 		Find(&messages)
 
@@ -219,19 +284,23 @@ func (d *DBAdapter) poll(ctx context.Context, topic string, handler broker.Handl
 		return nil
 	}
 
-	// 2. Mark as processing
-	// We update in memory then save individually inside goroutine or batch update here.
-	// Batch update status to 'processing' to claim them processing.
-	ids := make([]uint, len(messages))
-	for i, m := range messages {
-		ids[i] = m.ID
+	// 2. Claim each message atomically (pending -> processing). When several
+	// instances run with the same worker_name they may SELECT the same rows;
+	// the conditional UPDATE guarantees only one of them wins each row, so a
+	// message is never processed twice.
+	claimed := messages[:0]
+	for _, m := range messages {
+		res := d.db.WithContext(ctx).Model(&BrokerMessage{}).
+			Where("id = ? AND status = ?", m.ID, statusPending).
+			Updates(map[string]interface{}{"status": statusProcessing, "processing_at": now()})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 1 {
+			claimed = append(claimed, m)
+		}
 	}
-
-	if err := d.db.WithContext(ctx).Model(&BrokerMessage{}).
-		Where("id IN ?", ids).
-		Update("status", "processing").Error; err != nil {
-		return err
-	}
+	messages = claimed
 
 	// 3. Process messages
 	var wg sync.WaitGroup
@@ -256,7 +325,7 @@ func (d *DBAdapter) poll(ctx context.Context, topic string, handler broker.Handl
 				d.incrementRetry(context.Background(), msg.ID, err.Error())
 			} else {
 				// Success
-				d.updateStatus(context.Background(), msg.ID, "done", "")
+				d.updateStatus(context.Background(), msg.ID, statusDone, "")
 			}
 		}(m)
 	}
@@ -274,17 +343,21 @@ func (d *DBAdapter) updateStatus(ctx context.Context, id uint, status string, er
 	if errorMsg != "" {
 		updates["error_message"] = errorMsg
 	}
-	d.db.WithContext(ctx).Model(&BrokerMessage{}).Where("id = ?", id).Updates(updates)
+	if err := d.db.WithContext(ctx).Model(&BrokerMessage{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+		log.Printf("DB update status for message ID %d failed: %v", id, err)
+	}
 }
 
 func (d *DBAdapter) incrementRetry(ctx context.Context, id uint, errorMsg string) {
-	// Custom increment logic might be needed or fetch-update
-	// Using gorm expression for atomic increment
-	d.db.WithContext(ctx).Model(&BrokerMessage{}).Where("id = ?", id).Updates(map[string]interface{}{
-		"status":        "pending", // Set back to pending so it can be picked up again
-		"retry_count":   gorm.Expr("retry_count + ?", 1),
-		"error_message": errorMsg,
-	})
+	// Back to pending for another attempt, or failed once max_retry retries
+	// have been used up. Raw SQL keeps the SET order explicit (see failOrRetrySQL).
+	err := d.db.WithContext(ctx).Exec(
+		"UPDATE broker_messages SET "+failOrRetrySQL+", retry_count = retry_count + 1, error_message = ? WHERE id = ?",
+		d.maxRetry, errorMsg, id,
+	).Error
+	if err != nil {
+		log.Printf("DB increment retry for message ID %d failed: %v", id, err)
+	}
 }
 
 func init() {

@@ -14,14 +14,15 @@ func (Broker) TableName() string {
 }
 
 type BrokerMessage struct {
-	ID           uint      `gorm:"primaryKey"`
-	WorkerName   string    `gorm:"column:worker_name;type:varchar(255);not null"`
-	Topic        string    `gorm:"column:topic;type:varchar(255);not null"`
-	Payload      *string   `gorm:"column:payload;type:text"`
-	Status       string    `gorm:"column:status;type:varchar(15);not null;default:'pending'"`
-	RetryCount   int       `gorm:"column:retry_count;type:int(11);not null;default:0"`
-	ErrorMessage *string   `gorm:"column:error_message;type:text"`
-	CreatedAt    time.Time `gorm:"column:created_at;type:datetime;not null"`
+	ID           uint       `gorm:"primaryKey"`
+	WorkerName   string     `gorm:"column:worker_name;type:varchar(255);not null"`
+	Topic        string     `gorm:"column:topic;type:varchar(255);not null"`
+	Payload      *string    `gorm:"column:payload;type:text"`
+	Status       string     `gorm:"column:status;type:varchar(15);not null;default:'pending'"`
+	RetryCount   int        `gorm:"column:retry_count;type:int(11);not null;default:0"`
+	ErrorMessage *string    `gorm:"column:error_message;type:text"`
+	CreatedAt    time.Time  `gorm:"column:created_at;type:datetime;not null"`
+	ProcessingAt *time.Time `gorm:"column:processing_at;type:datetime"`
 }
 
 func (BrokerMessage) TableName() string {
